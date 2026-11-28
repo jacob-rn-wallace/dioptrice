@@ -1,4 +1,1404 @@
-"""Model-based bundle adjustment: unknowns are the model parameters, the instance placements and every camera (rotation, translation, focal length, principal point with priors); observations are marked points AND marked edge segments (Facade objective, thesis 5.4.1); staged solve with priors, bounds, robust loss, sparse Jacobian; two-step automatic initial estimate (thesis 5.4.3); covariance. Origin: original research bundle.py (points only, works) and the Facade objective (NEW).
+"""Staged bundle adjustment over marked points and Facade edge segments.
 
-STATUS: skeleton only (nothing implemented yet).
+Supports two complementary solves:
+1. ``solve_point_bundle``: joint bundle over camera parameters (rotation,
+   translation, log focal length, principal-point offset) and unknown 3D point
+   coordinates anchored by known reference features.
+2. ``solve_model_bundle``: model-based bundle over parametric primitive
+   dimensions (``dioptrice.model``), instance placements, and camera parameters
+   using marked points, Facade edge-segment disparities (thesis eq. 5.4,
+   ``docs/FACADE-NOTES.md``), and optional reference anchors.
+
+Coordinate conventions:
+- World/reference frame: right-handed 3D millimetres.
+- Camera projection: ``X_cam = R @ X_world + t``, ``+Z_cam`` forward,
+  ``u = f * X_cam[0] / X_cam[2] + width / 2 + pp_offset[0]``,
+  ``v = f * X_cam[1] / X_cam[2] + height / 2 + pp_offset[1]``.
+- Residuals are scaled to pixels of a 2000-px-wide reference image so photos
+  of different resolutions contribute consistently.
+
+Honest limits:
+- Lens distortion is not modelled yet.
+- Gauss-Newton covariance captures statistical uncertainty only; narrow ray
+  intersection angles (``max_ray_angle_deg``) and confounded model parameters
+  are flagged separately.
 """
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+import cv2
+import numpy as np
+from scipy.optimize import least_squares
+from scipy.sparse import lil_matrix
+
+from dioptrice import marks, model, refobj
+from dioptrice.marks import MarkFile
+from dioptrice.model import ModelSpec
+from dioptrice.refobj import CameraPoseEstimate, ReferenceObject
+
+
+class BundleError(ValueError):
+    """Raised when bundle inputs are empty, inconsistent, or unsolvable."""
+
+
+@dataclass(frozen=True)
+class BundleOptions:
+    """Configuration for staged point and model bundle adjustments."""
+
+    min_views: int = 2
+    prior_f: float = 0.30
+    prior_pp: float = 0.10
+    prior_ref_pose_rot: float = 0.01
+    prior_ref_pose_trans: float = 0.01
+    prior_weight: float = 3.0
+    f_min_factor: float = 0.2
+    f_max_factor: float = 40.0
+    pp_max_factor: float = 0.30
+    max_start_f_factor: float = 15.0
+    pnp_f_factors: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
+    pnp_max_rms_frac: float = 0.01
+    min_ray_angle_deg: float = 5.0
+    loss: str = "soft_l1"
+    f_scale: float = 3.0
+    max_nfev: int = 80
+    edge_length_ref_px: float = 100.0
+
+
+@dataclass
+class CameraResult:
+    """Solved camera state and per-photograph diagnostics."""
+
+    photo_id: str
+    width: int
+    height: int
+    rvec: np.ndarray
+    t: np.ndarray
+    f_px: float
+    f_start_px: float
+    pp_offset: tuple[float, float]
+    rms_px2000: float
+    n_obs: int
+    from_reference: bool
+
+    @property
+    def R(self) -> np.ndarray:
+        return cv2.Rodrigues(np.asarray(self.rvec, dtype=float))[0]
+
+    @property
+    def centre(self) -> np.ndarray:
+        R = self.R
+        return -R.T @ np.asarray(self.t, dtype=float)
+
+    def as_vec(self) -> np.ndarray:
+        return np.array(
+            [
+                *self.rvec,
+                *self.t,
+                math.log(self.f_px),
+                self.pp_offset[0],
+                self.pp_offset[1],
+            ],
+            dtype=float,
+        )
+
+
+@dataclass
+class PointEstimate:
+    """Solved 3D point with statistical standard deviation and ray geometry."""
+
+    id: str
+    xyz: np.ndarray
+    sd_xyz: np.ndarray | None
+    n_views: int
+    max_ray_angle_deg: float
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PointBundleResult:
+    """Output of ``solve_point_bundle``."""
+
+    cameras: dict[str, CameraResult]
+    points: dict[str, PointEstimate]
+    stage_rms_px2000: dict[str, tuple[float, float]]
+    overall_rms_px2000: float
+    covariance: np.ndarray | None
+    point_cov_offset: dict[str, int]
+    warnings: list[str] = field(default_factory=list)
+
+    def distance(self, a: str, b: str) -> tuple[float, float | None] | None:
+        """Return ``(distance_mm, sd_mm)`` between two solved points."""
+        if a not in self.points or b not in self.points:
+            return None
+        pa, pb = self.points[a].xyz, self.points[b].xyz
+        diff = pa - pb
+        dist = float(np.linalg.norm(diff))
+        if (
+            self.covariance is None
+            or a not in self.point_cov_offset
+            or b not in self.point_cov_offset
+            or dist <= 1e-12
+        ):
+            return dist, None
+        ia, ib = self.point_cov_offset[a], self.point_cov_offset[b]
+        g = diff / dist
+        grad = np.concatenate([g, -g])
+        idx = list(range(ia, ia + 3)) + list(range(ib, ib + 3))
+        var = float(grad @ self.covariance[np.ix_(idx, idx)] @ grad)
+        return dist, float(math.sqrt(max(var, 0.0)))
+
+
+@dataclass
+class ModelBundleResult:
+    """Output of ``solve_model_bundle``."""
+
+    dims: dict[str, float]
+    sd: dict[str, float]
+    poses: dict[str, tuple[np.ndarray, np.ndarray]]
+    cameras: dict[str, CameraResult]
+    stage_rms_px2000: dict[str, tuple[float, float]]
+    point_rms_px2000: float | None
+    edge_rms_px2000: float | None
+    warnings: list[str] = field(default_factory=list)
+
+
+def _cam_vec_from_estimate(est: CameraPoseEstimate | CameraResult) -> np.ndarray:
+    return np.array(
+        [
+            *np.asarray(est.rvec, dtype=float).ravel(),
+            *np.asarray(est.t, dtype=float).ravel(),
+            math.log(float(est.f_px)),
+            float(est.pp_offset[0]),
+            float(est.pp_offset[1]),
+        ],
+        dtype=float,
+    )
+
+
+def _project_cam_vec(
+    cam_vec: np.ndarray, X: np.ndarray, width: int, height: int
+) -> tuple[np.ndarray, np.ndarray]:
+    return refobj.project_pinhole(
+        X,
+        cam_vec[:3],
+        cam_vec[3:6],
+        math.exp(float(cam_vec[6])),
+        width,
+        height,
+        (float(cam_vec[7]), float(cam_vec[8])),
+    )
+
+
+def _ray_direction(cam_vec: np.ndarray, x: float, y: float, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
+    R, _ = cv2.Rodrigues(cam_vec[:3])
+    C = -R.T @ cam_vec[3:6]
+    f = math.exp(float(cam_vec[6]))
+    cx = width / 2.0 + float(cam_vec[7])
+    cy = height / 2.0 + float(cam_vec[8])
+    d = R.T @ np.array([(x - cx) / f, (y - cy) / f, 1.0], dtype=float)
+    d /= np.linalg.norm(d)
+    return C, d
+
+
+def triangulate_point(
+    cam_vectors: Sequence[np.ndarray],
+    pixels: Sequence[tuple[float, float]],
+    sizes: Sequence[tuple[int, int]],
+) -> tuple[np.ndarray, float] | None:
+    """Triangulate the closest point to >= 2 camera rays and return ``(xyz, max_ray_angle_deg)``."""
+    if len(cam_vectors) < 2:
+        return None
+    A = np.zeros((3, 3), dtype=float)
+    b = np.zeros(3, dtype=float)
+    dirs: list[np.ndarray] = []
+    for cvec, (x, y), (w, h) in zip(cam_vectors, pixels, sizes):
+        C, d = _ray_direction(cvec, x, y, w, h)
+        M = np.eye(3) - np.outer(d, d)
+        A += M
+        b += M @ C
+        dirs.append(d)
+
+    sv = np.linalg.svd(A, compute_uv=False)
+    if sv[0] <= 1e-12 or sv[2] <= 1e-9 * sv[0]:
+        return None
+    X = np.linalg.solve(A, b)
+    max_ang = 0.0
+    for i in range(len(dirs)):
+        for j in range(i + 1, len(dirs)):
+            dot = float(np.clip(dirs[i] @ dirs[j], -1.0, 1.0))
+            ang = math.degrees(math.acos(dot))
+            if ang > max_ang:
+                max_ang = ang
+    return X, max_ang
+
+
+def _group_mark_files(
+    mark_files: Sequence[MarkFile], skip_photos: set[str]
+) -> tuple[
+    dict[str, tuple[int, int]],
+    dict[str, dict[str, tuple[float, float]]],
+    dict[str, dict[str, tuple[np.ndarray, np.ndarray]]],
+    dict[str, list[MarkFile]],
+]:
+    kept = [mf for mf in mark_files if mf.photo_id not in skip_photos]
+    sizes = marks.check_photo_sizes(kept, require_size=True)
+    pts_obs: dict[str, dict[str, tuple[float, float]]] = {}
+    edge_obs: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
+    by_photo: dict[str, list[MarkFile]] = {}
+    for mf in kept:
+        by_photo.setdefault(mf.photo_id, []).append(mf)
+        p_map = pts_obs.setdefault(mf.photo_id, {})
+        for fid, pm in mf.points.items():
+            p_map[fid] = (float(pm.x), float(pm.y))
+        e_map = edge_obs.setdefault(mf.photo_id, {})
+        for eid, em in mf.edges.items():
+            e_map[eid] = em.endpoints()
+    return sizes, pts_obs, edge_obs, by_photo
+
+
+def _seed_reference_cameras(
+    reference: ReferenceObject | None,
+    by_photo: Mapping[str, list[MarkFile]],
+    pts_obs: Mapping[str, Mapping[str, tuple[float, float]]],
+    sizes: Mapping[str, tuple[int, int]],
+    initial_poses: Mapping[str, CameraPoseEstimate | CameraResult] | None,
+) -> tuple[dict[str, np.ndarray], dict[str, float], set[str]]:
+    cam_vecs: dict[str, np.ndarray] = {}
+    f_starts: dict[str, float] = {}
+    ref_posed: set[str] = set()
+
+    if initial_poses is not None:
+        for pid, est in initial_poses.items():
+            if pid in sizes:
+                cam_vecs[pid] = _cam_vec_from_estimate(est)
+                f_starts[pid] = float(est.f_px)
+                if getattr(est, "from_reference", True):
+                    ref_posed.add(pid)
+        return cam_vecs, f_starts, ref_posed
+
+    if reference is None:
+        return cam_vecs, f_starts, ref_posed
+
+    active = reference.active_features()
+    for pid, mfs in sorted(by_photo.items()):
+        obs = pts_obs.get(pid, {})
+        matched_ids = [fid for fid in sorted(active) if fid in obs]
+        if len(matched_ids) < 4:
+            continue
+        is_planar = reference.is_planar(matched_ids)
+        if not is_planar and len(matched_ids) < 6:
+            continue
+        w, h = sizes[pid]
+        synth_mf = MarkFile(
+            photo_id=pid,
+            feature_set=mfs[0].feature_set,
+            width=w,
+            height=h,
+            points={fid: marks.PointMark(id=fid, x=obs[fid][0], y=obs[fid][1]) for fid in matched_ids},
+        )
+        try:
+            est = refobj.estimate_camera_pose(reference, synth_mf, free_f=True)
+        except refobj.ReferenceError:
+            continue
+        if est.rms_px >= 0.02 * max(w, h):
+            continue
+        cam_vecs[pid] = _cam_vec_from_estimate(est)
+        f_starts[pid] = float(est.f_px)
+        ref_posed.add(pid)
+
+    return cam_vecs, f_starts, ref_posed
+
+
+def _pnp_pose_for_photo(
+    X: np.ndarray,
+    x2: np.ndarray,
+    width: int,
+    height: int,
+    options: BundleOptions,
+) -> tuple[np.ndarray, float] | None:
+    if len(X) < 6:
+        return None
+    sv = np.linalg.svd(X - X.mean(axis=0), compute_uv=False)
+    if sv[0] <= 1e-12 or sv[2] < 1e-3 * sv[0]:
+        return None
+
+    max_dim = float(max(width, height))
+    best: tuple[np.ndarray, float] | None = None
+    for kf in options.pnp_f_factors:
+        f0 = float(kf * max_dim)
+        K = np.array([[f0, 0.0, width / 2.0], [0.0, f0, height / 2.0], [0.0, 0.0, 1.0]])
+        ok, rv0, t0 = cv2.solvePnP(X, x2, K, None, flags=cv2.SOLVEPNP_EPNP)
+        if not ok:
+            continue
+        x_init = np.concatenate([rv0.ravel(), t0.ravel(), [math.log(f0)]])
+        lo = [-np.inf] * 6 + [math.log(options.f_min_factor * max_dim)]
+        hi = [np.inf] * 6 + [math.log(options.f_max_factor * max_dim)]
+
+        def res(vec: np.ndarray) -> np.ndarray:
+            cvec = np.array([*vec[:6], vec[6], 0.0, 0.0], dtype=float)
+            q, z = _project_cam_vec(cvec, X, width, height)
+            return np.where(z[:, None] > 1.0, q - x2, 1e3).ravel()
+
+        try:
+            sol = least_squares(
+                res,
+                x_init,
+                bounds=(lo, hi),
+                loss=options.loss,
+                f_scale=options.f_scale,
+                max_nfev=300,
+            )
+        except Exception:
+            continue
+        rr = res(sol.x).reshape(-1, 2)
+        rms = float(math.sqrt(float(np.mean(np.sum(rr**2, axis=1)))))
+        if best is None or rms < best[1]:
+            best = (np.array([*sol.x[:6], sol.x[6], 0.0, 0.0], dtype=float), rms)
+
+    if best is None or best[1] >= options.pnp_max_rms_frac * max_dim:
+        return None
+    return best[0], float(math.exp(best[0][6]))
+
+
+def _camera_priors(
+    C: np.ndarray,
+    C_start: np.ndarray,
+    f_starts: np.ndarray,
+    sizes: Sequence[tuple[int, int]],
+    ref_posed_mask: Sequence[bool],
+    lock_ref_pose: bool,
+    options: BundleOptions,
+) -> list[float]:
+    pri: list[float] = []
+    pw = options.prior_weight
+    for c_idx, (w, h) in enumerate(sizes):
+        pri.append((C[c_idx, 6] - math.log(f_starts[c_idx])) / options.prior_f * pw)
+        pri.append(C[c_idx, 7] / (options.prior_pp * w) * pw)
+        pri.append(C[c_idx, 8] / (options.prior_pp * h) * pw)
+        if lock_ref_pose and ref_posed_mask[c_idx]:
+            pri.extend(
+                ((C[c_idx, :3] - C_start[c_idx, :3]) / options.prior_ref_pose_rot * pw).tolist()
+            )
+            t_scale = max(float(np.linalg.norm(C_start[c_idx, 3:6])), 1.0)
+            pri.extend(
+                (
+                    (C[c_idx, 3:6] - C_start[c_idx, 3:6])
+                    / (options.prior_ref_pose_trans * t_scale)
+                    * pw
+                ).tolist()
+            )
+    return pri
+
+
+def _camera_bounds(
+    sizes: Sequence[tuple[int, int]], options: BundleOptions
+) -> tuple[list[float], list[float]]:
+    lo: list[float] = []
+    hi: list[float] = []
+    for w, h in sizes:
+        m = float(max(w, h))
+        lo.extend(
+            [-np.inf] * 6
+            + [
+                math.log(options.f_min_factor * m),
+                -options.pp_max_factor * w,
+                -options.pp_max_factor * h,
+            ]
+        )
+        hi.extend(
+            [np.inf] * 6
+            + [
+                math.log(options.f_max_factor * m),
+                options.pp_max_factor * w,
+                options.pp_max_factor * h,
+            ]
+        )
+    return lo, hi
+
+
+def _gn_covariance(sol: Any, n_res: int, n_params: int) -> np.ndarray | None:
+    if sol.jac is None or n_params == 0:
+        return None
+    J = sol.jac.toarray() if hasattr(sol.jac, "toarray") else np.asarray(sol.jac, dtype=float)
+    dof = max(n_res - n_params, 1)
+    return np.linalg.pinv(J.T @ J) * (2.0 * float(sol.cost) / dof)
+
+
+def solve_point_bundle(
+    mark_files: Sequence[MarkFile],
+    *,
+    reference: ReferenceObject | None = None,
+    initial_poses: Mapping[str, CameraPoseEstimate | CameraResult] | None = None,
+    skip_photos: Iterable[str] = (),
+    options: BundleOptions | None = None,
+) -> PointBundleResult:
+    """Solve staged point-based bundle adjustment over cameras and unknown 3D points."""
+    opts = options or BundleOptions()
+    skip = set(skip_photos)
+    sizes, pts_obs, _, by_photo = _group_mark_files(mark_files, skip)
+    if not pts_obs:
+        raise BundleError("No point mark observations supplied")
+
+    active_ref = reference.active_features() if reference is not None else {}
+    cam_vecs, f_starts, ref_posed = _seed_reference_cameras(
+        reference, by_photo, pts_obs, sizes, initial_poses
+    )
+    if not cam_vecs:
+        raise BundleError("No cameras could be initialized from reference features or initial_poses")
+
+    unknown_ids = sorted(
+        {fid for obs in pts_obs.values() for fid in obs if fid not in active_ref}
+    )
+    tri_pts: dict[str, tuple[np.ndarray, int, float]] = {}
+
+    def refresh_triangulation() -> None:
+        for fid in unknown_ids:
+            cvs, px_list, sz_list = [], [], []
+            for pid in sorted(cam_vecs):
+                if fid in pts_obs[pid]:
+                    cvs.append(cam_vecs[pid])
+                    px_list.append(pts_obs[pid][fid])
+                    sz_list.append(sizes[pid])
+            res = triangulate_point(cvs, px_list, sz_list)
+            if res is not None:
+                tri_pts[fid] = (res[0], len(cvs), res[1])
+
+    refresh_triangulation()
+    for _ in range(6):
+        added = 0
+        for pid in sorted(pts_obs):
+            if pid in cam_vecs:
+                continue
+            ks = [fid for fid in pts_obs[pid] if fid in active_ref or fid in tri_pts]
+            if len(ks) < 6:
+                continue
+            X = np.asarray(
+                [active_ref[fid].xyz if fid in active_ref else tri_pts[fid][0] for fid in ks],
+                dtype=float,
+            )
+            x2 = np.asarray([pts_obs[pid][fid] for fid in ks], dtype=float)
+            w, h = sizes[pid]
+            pnp = _pnp_pose_for_photo(X, x2, w, h, opts)
+            if pnp is not None:
+                cam_vecs[pid], f_starts[pid] = pnp
+                added += 1
+        if not added:
+            break
+        refresh_triangulation()
+
+    posed = [
+        pid
+        for pid in sorted(cam_vecs)
+        if math.exp(float(cam_vecs[pid][6])) < opts.max_start_f_factor * max(sizes[pid])
+    ]
+    if not posed:
+        raise BundleError("No non-degenerate posed photographs remain")
+
+    use_pts = [
+        fid
+        for fid in unknown_ids
+        if fid in tri_pts and sum(1 for pid in posed if fid in pts_obs[pid]) >= opts.min_views
+    ]
+    p_idx = {fid: i for i, fid in enumerate(use_pts)}
+    c_idx_map = {pid: i for i, pid in enumerate(posed)}
+
+    terms: list[tuple[int, int, tuple[float, float], np.ndarray]] = []
+    for pid in posed:
+        ci = c_idx_map[pid]
+        for fid, xy in sorted(pts_obs[pid].items()):
+            if fid in active_ref:
+                terms.append((ci, -1, xy, active_ref[fid].xyz))
+            elif fid in p_idx:
+                terms.append((ci, p_idx[fid], xy, np.zeros(3, dtype=float)))
+
+    if not terms:
+        raise BundleError("No valid point observations among posed cameras")
+
+    nC, nP, nT = len(posed), len(use_pts), len(terms)
+    tc = np.asarray([t[0] for t in terms], dtype=int)
+    tk = np.asarray([t[1] for t in terms], dtype=int)
+    txy = np.asarray([t[2] for t in terms], dtype=float)
+    tX = np.asarray([t[3] for t in terms], dtype=float)
+    posed_sizes = [sizes[pid] for pid in posed]
+    sc2000 = np.asarray([2000.0 / max(sz) for sz in posed_sizes], dtype=float)
+    ref_mask = [pid in ref_posed for pid in posed]
+    f_arr = np.asarray([f_starts[pid] for pid in posed], dtype=float)
+
+    C0 = np.asarray([cam_vecs[pid] for pid in posed], dtype=float)
+    C_init = C0.copy()
+    P0 = np.asarray([tri_pts[fid][0] for fid in use_pts], dtype=float) if nP else np.zeros((0, 3))
+
+    stage_rms: dict[str, tuple[float, float]] = {}
+    final_sol = None
+    final_nr = 0
+    final_nx = 0
+
+    stages = [
+        ("A_points", np.zeros(nC, dtype=bool), True, False),
+        ("B_ref_cams_points", np.asarray(ref_mask, dtype=bool), True, True),
+        ("C_all_cams_points", np.ones(nC, dtype=bool), True, False),
+    ]
+
+    for label, free_cam_mask, free_pts, lock_ref_pose in stages:
+        free_cams = np.where(free_cam_mask)[0]
+        if len(free_cams) == 0 and not (free_pts and nP > 0):
+            continue
+        fc_map = {int(c): i for i, c in enumerate(free_cams)}
+        nfc = len(free_cams)
+
+        def unpack(vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            C = C0.copy()
+            P = P0.copy()
+            if nfc:
+                C[free_cams] = vec[: 9 * nfc].reshape(nfc, 9)
+            if free_pts and nP:
+                P = vec[9 * nfc :].reshape(nP, 3)
+            return C, P
+
+        def resid(vec: np.ndarray) -> np.ndarray:
+            C, P = unpack(vec)
+            X = np.where((tk >= 0)[:, None], P[np.maximum(tk, 0)], tX) if nP else tX
+            out = np.zeros((nT, 2), dtype=float)
+            for ci, (w, h) in enumerate(posed_sizes):
+                m = tc == ci
+                if not np.any(m):
+                    continue
+                q, z = _project_cam_vec(C[ci], X[m], w, h)
+                out[m] = np.where(z[:, None] > 1.0, q - txy[m], 1e3) * sc2000[ci]
+            pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, lock_ref_pose, opts)
+            return np.concatenate([out.ravel(), np.asarray(pri, dtype=float)])
+
+        nx = 9 * nfc + (3 * nP if free_pts else 0)
+        n_pri = sum(3 + (6 if (lock_ref_pose and rm) else 0) for rm in ref_mask)
+        nr = 2 * nT + n_pri
+        S = lil_matrix((nr, nx), dtype=int)
+        for i in range(nT):
+            ci = int(tc[i])
+            if ci in fc_map:
+                col = 9 * fc_map[ci]
+                S[2 * i : 2 * i + 2, col : col + 9] = 1
+            if free_pts and tk[i] >= 0:
+                pcol = 9 * nfc + 3 * int(tk[i])
+                S[2 * i : 2 * i + 2, pcol : pcol + 3] = 1
+        row = 2 * nT
+        for ci in range(nC):
+            k = 3 + (6 if (lock_ref_pose and ref_mask[ci]) else 0)
+            if ci in fc_map:
+                col = 9 * fc_map[ci]
+                S[row : row + k, col : col + 9] = 1
+            row += k
+
+        x0 = np.concatenate(
+            [
+                C0[free_cams].ravel() if nfc else np.zeros(0),
+                P0.ravel() if (free_pts and nP) else np.zeros(0),
+            ]
+        )
+        lo_c, hi_c = _camera_bounds([posed_sizes[c] for c in free_cams], opts)
+        lo = np.asarray(lo_c + ([-np.inf] * (3 * nP) if (free_pts and nP) else []), dtype=float)
+        hi = np.asarray(hi_c + ([np.inf] * (3 * nP) if (free_pts and nP) else []), dtype=float)
+
+        r0 = resid(x0)
+        sol = least_squares(
+            resid,
+            x0,
+            jac_sparsity=S.tocsr(),
+            bounds=(lo, hi),
+            loss=opts.loss,
+            f_scale=opts.f_scale,
+            max_nfev=opts.max_nfev,
+            x_scale="jac",
+            method="trf",
+        )
+        C0, P0 = unpack(sol.x)
+        r1 = resid(sol.x)
+        rms0 = float(math.sqrt(float(np.mean(r0[: 2 * nT] ** 2))))
+        rms1 = float(math.sqrt(float(np.mean(r1[: 2 * nT] ** 2))))
+        stage_rms[label] = (rms0, rms1)
+        final_sol, final_nr, final_nx = sol, nr, nx
+
+    cov = _gn_covariance(final_sol, final_nr, final_nx)
+    cov_base = 9 * len(posed)  # Stage C has all posed cameras free
+
+    cam_results: dict[str, CameraResult] = {}
+    all_obs_err2: list[float] = []
+    for ci, pid in enumerate(posed):
+        w, h = sizes[pid]
+        m = tc == ci
+        X_sub = np.where((tk[m] >= 0)[:, None], P0[np.maximum(tk[m], 0)], tX[m]) if nP else tX[m]
+        q, _ = _project_cam_vec(C0[ci], X_sub, w, h)
+        errs = np.hypot(*(q - txy[m]).T) * sc2000[ci]
+        all_obs_err2.extend((errs**2).tolist())
+        cam_results[pid] = CameraResult(
+            photo_id=pid,
+            width=w,
+            height=h,
+            rvec=C0[ci, :3].copy(),
+            t=C0[ci, 3:6].copy(),
+            f_px=float(math.exp(float(C0[ci, 6]))),
+            f_start_px=float(f_starts[pid]),
+            pp_offset=(float(C0[ci, 7]), float(C0[ci, 8])),
+            rms_px2000=float(math.sqrt(float(np.mean(errs**2)))),
+            n_obs=int(np.sum(m)),
+            from_reference=(pid in ref_posed),
+        )
+
+    bundle_warnings: list[str] = []
+    point_results: dict[str, PointEstimate] = {}
+    cov_offsets: dict[str, int] = {}
+    for i, fid in enumerate(use_pts):
+        cvs, px_list, sz_list = [], [], []
+        for ci, pid in enumerate(posed):
+            if fid in pts_obs[pid]:
+                cvs.append(C0[ci])
+                px_list.append(pts_obs[pid][fid])
+                sz_list.append(sizes[pid])
+        tri_info = triangulate_point(cvs, px_list, sz_list)
+        max_ang = tri_info[1] if tri_info is not None else 0.0
+        sd_xyz = None
+        if cov is not None and cov.shape[0] >= cov_base + 3 * (i + 1):
+            off = cov_base + 3 * i
+            cov_offsets[fid] = off
+            sd_xyz = np.array(
+                [math.sqrt(max(float(cov[off + j, off + j]), 0.0)) for j in range(3)],
+                dtype=float,
+            )
+        p_warns: list[str] = []
+        if max_ang < opts.min_ray_angle_deg:
+            msg = (
+                f"Point {fid!r} has narrow ray angle ({max_ang:.1f} deg); "
+                "depth along line of sight is weakly determined."
+            )
+            p_warns.append(msg)
+            bundle_warnings.append(msg)
+        point_results[fid] = PointEstimate(
+            id=fid,
+            xyz=P0[i].copy(),
+            sd_xyz=sd_xyz,
+            n_views=len(cvs),
+            max_ray_angle_deg=max_ang,
+            warnings=p_warns,
+        )
+
+    overall_rms = float(math.sqrt(float(np.mean(all_obs_err2)))) if all_obs_err2 else 0.0
+    return PointBundleResult(
+        cameras=cam_results,
+        points=point_results,
+        stage_rms_px2000=stage_rms,
+        overall_rms_px2000=overall_rms,
+        covariance=cov,
+        point_cov_offset=cov_offsets,
+        warnings=bundle_warnings,
+    )
+
+
+def facade_edge_error(
+    line_point: np.ndarray,
+    line_dir: np.ndarray,
+    rvec: np.ndarray,
+    t: np.ndarray,
+    endpoints_px: tuple[np.ndarray, np.ndarray],
+    f_px: float,
+    width: int,
+    height: int,
+    pp_offset: tuple[float, float] = (0.0, 0.0),
+) -> float:
+    """Exact Facade edge disparity ``m^T (A_px^T B A_px) m`` in squared pixels (eq. 5.4).
+
+    Uses ``m = R (v x (d - C))`` (eq. 5.3) with ``C = -R^T t`` and
+    ``A_px = [[u1 - cx, v1 - cy, f], [u2 - cx, v2 - cy, f]]``.
+    """
+    R, _ = cv2.Rodrigues(np.asarray(rvec, dtype=float))
+    C = -R.T @ np.asarray(t, dtype=float)
+    v = np.asarray(line_dir, dtype=float)
+    v_norm = float(np.linalg.norm(v))
+    if v_norm > 1e-12:
+        v = v / v_norm
+    m = R @ np.cross(v, np.asarray(line_point, dtype=float) - C)
+    denom2 = float(m[0] ** 2 + m[1] ** 2)
+    if denom2 <= 1e-24:
+        return 1e8
+
+    p1, p2 = endpoints_px
+    length = float(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
+    cx = width / 2.0 + pp_offset[0]
+    cy = height / 2.0 + pp_offset[1]
+    A = np.array(
+        [
+            [float(p1[0]) - cx, float(p1[1]) - cy, float(f_px)],
+            [float(p2[0]) - cx, float(p2[1]) - cy, float(f_px)],
+        ],
+        dtype=float,
+    )
+    B = (length / (3.0 * denom2)) * np.array([[1.0, 0.5], [0.5, 1.0]], dtype=float)
+    return float(m @ (A.T @ B @ A) @ m)
+
+
+def facade_edge_residuals_rt(
+    line_point: np.ndarray,
+    line_dir: np.ndarray,
+    R: np.ndarray,
+    cam_centre: np.ndarray,
+    f_px: float,
+    cx: float,
+    cy: float,
+    endpoints_px: tuple[np.ndarray, np.ndarray],
+    length_ref_px: float = 100.0,
+) -> tuple[float, float]:
+    """Fast precomputed-camera Facade edge residuals (eq. 5.4 square-root factor)."""
+    v = np.asarray(line_dir, dtype=float)
+    vn = float(np.linalg.norm(v))
+    if vn > 1e-12:
+        v = v / vn
+    m = R @ np.cross(v, np.asarray(line_point, dtype=float) - cam_centre)
+    denom = float(math.hypot(float(m[0]), float(m[1])))
+    if denom <= 1e-12:
+        return (1e3, 1e3)
+
+    p1, p2 = endpoints_px
+    h1 = (float(m[0]) * (float(p1[0]) - cx) + float(m[1]) * (float(p1[1]) - cy) + float(m[2]) * f_px) / denom
+    h2 = (float(m[0]) * (float(p2[0]) - cx) + float(m[1]) * (float(p2[1]) - cy) + float(m[2]) * f_px) / denom
+    length = float(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
+    w_len = length / max(length_ref_px, 1e-9)
+    return (
+        math.sqrt(w_len) * 0.5 * (h1 + h2),
+        math.sqrt(w_len / 12.0) * (h1 - h2),
+    )
+
+
+def facade_edge_residuals(
+    line_point: np.ndarray,
+    line_dir: np.ndarray,
+    cam_vec: np.ndarray,
+    endpoints_px: tuple[np.ndarray, np.ndarray],
+    width: int,
+    height: int,
+    length_ref_px: float = 100.0,
+) -> tuple[float, float]:
+    """Return 2 signed residuals whose sum of squares matches ``Err_i / length_ref_px``."""
+    R, _ = cv2.Rodrigues(cam_vec[:3])
+    C = -R.T @ cam_vec[3:6]
+    f_px = math.exp(float(cam_vec[6]))
+    cx = width / 2.0 + float(cam_vec[7])
+    cy = height / 2.0 + float(cam_vec[8])
+    return facade_edge_residuals_rt(
+        line_point, line_dir, R, C, f_px, cx, cy, endpoints_px, length_ref_px
+    )
+
+
+def _match_model_edges(
+    spec: ModelSpec,
+    edge_obs: Mapping[str, Mapping[str, tuple[np.ndarray, np.ndarray]]],
+) -> dict[str, tuple[str, str, str]]:
+    """Map observed edge mark IDs to ``(instance, primitive, edge_key)``."""
+    lookup: dict[str, tuple[str, str, str]] = {}
+    dims0 = spec.initial_dims()
+    sample_edges = model.model_edges(spec, dims0)
+    for ins in spec.instances:
+        for pn, ek in sample_edges:
+            lookup[model.feature_id(ins, pn, ek)] = (ins, pn, ek)
+            lookup[f"{ins}_{pn.upper()}_{ek}"] = (ins, pn, ek)
+    return {
+        eid: lookup[eid]
+        for obs in edge_obs.values()
+        for eid in obs
+        if eid in lookup
+    }
+
+
+def _match_model_points(
+    spec: ModelSpec,
+    pts_obs: Mapping[str, Mapping[str, tuple[float, float]]],
+) -> dict[str, tuple[str, str, str]]:
+    lookup = {
+        model.feature_id(ins, pn, ft): (ins, pn, ft)
+        for ins in spec.instances
+        for pn, ft in spec.features
+    }
+    return {
+        fid: lookup[fid]
+        for obs in pts_obs.values()
+        for fid in obs
+        if fid in lookup
+    }
+
+
+def facade_initial_estimate(
+    spec: ModelSpec,
+    edge_obs: Mapping[str, Mapping[str, tuple[np.ndarray, np.ndarray]]],
+    sizes: Mapping[str, tuple[int, int]],
+    *,
+    focal_guesses: Mapping[str, float] | None = None,
+    instance_poses: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+    """Facade thesis section 5.4.3 two-step initial estimate from marked edges.
+
+    Step 1 (eq. 5.8): estimate each camera rotation ``R_j`` from known model
+    edge directions ``v_i`` by minimizing ``sum_i (m0^T R_j v_i)^2``.
+    Step 2 (eq. 5.9): estimate camera translations ``t_j`` and free model
+    dimensions ``dims`` jointly while holding ``R_j`` fixed (with the first
+    free dimension anchored to its initial guess if no external scale exists).
+    """
+    dims0 = spec.initial_dims()
+    edge_map = _match_model_edges(spec, edge_obs)
+    poses = dict(instance_poses or {})
+    for ins in spec.instances:
+        poses.setdefault(ins, (np.eye(3), np.zeros(3, dtype=float)))
+
+    sample_edges = model.model_edges(spec, dims0)
+    cam_vecs: dict[str, np.ndarray] = {}
+    R_init: dict[str, np.ndarray] = {}
+    m0_cache: dict[tuple[str, str], np.ndarray] = {}
+
+    for pid in sorted(edge_obs):
+        obs = {eid: seg for eid, seg in edge_obs[pid].items() if eid in edge_map}
+        if len(obs) < 3:
+            continue
+        w, h = sizes[pid]
+        f_px = float((focal_guesses or {}).get(pid, 1.5 * max(w, h)))
+        cx, cy = w / 2.0, h / 2.0
+        pairs: list[tuple[np.ndarray, np.ndarray]] = []
+        for eid, (p1, p2) in obs.items():
+            r1 = np.array([p1[0] - cx, p1[1] - cy, f_px], dtype=float)
+            r2 = np.array([p2[0] - cx, p2[1] - cy, f_px], dtype=float)
+            m0 = np.cross(r1, r2)
+            mn = float(np.linalg.norm(m0))
+            if mn <= 1e-12:
+                continue
+            m0 /= mn
+            m0_cache[(pid, eid)] = m0
+            ins, pn, ek = edge_map[eid]
+            q0, q1 = sample_edges[(pn, ek)]
+            v_world = poses[ins][0] @ (q1 - q0)
+            vn = float(np.linalg.norm(v_world))
+            if vn > 1e-12:
+                pairs.append((m0, v_world / vn))
+        if len(pairs) < 3:
+            continue
+
+        best_rv = np.zeros(3, dtype=float)
+        best_cost = math.inf
+        # Try 4 symmetric yaw seeds to avoid local antipodal minima
+        for yaw in (0.0, math.pi / 2.0, math.pi, -math.pi / 2.0):
+            rv0 = np.array([0.0, yaw, 0.0], dtype=float)
+
+            def rot_res(rv: np.ndarray) -> np.ndarray:
+                R, _ = cv2.Rodrigues(rv)
+                return np.asarray([float(m0 @ (R @ v)) for m0, v in pairs], dtype=float)
+
+            sol = least_squares(rot_res, rv0, max_nfev=150)
+            c = float(sol.cost)
+            if c < best_cost:
+                best_cost = c
+                best_rv = sol.x.copy()
+        R_best, _ = cv2.Rodrigues(best_rv)
+        R_init[pid] = R_best
+
+    if not R_init:
+        return {}, dims0
+
+    posed = sorted(R_init)
+    pts_sample = list(model.model_points(spec, dims0).values())
+    if pts_sample:
+        ins0 = spec.instances[0]
+        cen = poses[ins0][0] @ np.mean(pts_sample, axis=0) + poses[ins0][1]
+    else:
+        cen = np.zeros(3, dtype=float)
+
+    # Eq. 5.8 has 4 SO(3) axis-flip ambiguities (diag(+-1, +-1, +-1) with det +1).
+    # For each camera, pick the flip whose least-squares t places the object at z > 0
+    # and gives minimum Facade edge error on the initial guessed dimensions.
+    flips = (
+        np.diag([1.0, 1.0, 1.0]),
+        np.diag([1.0, -1.0, -1.0]),
+        np.diag([-1.0, 1.0, -1.0]),
+        np.diag([-1.0, -1.0, 1.0]),
+    )
+    for pid in posed:
+        w, h = sizes[pid]
+        f_px = float((focal_guesses or {}).get(pid, 1.5 * max(w, h)))
+        cx, cy = w / 2.0, h / 2.0
+        best_R = R_init[pid]
+        best_t = np.array([0.0, 0.0, 1500.0])
+        best_err = math.inf
+        obs_eids = [eid for eid in edge_obs[pid] if (pid, eid) in m0_cache]
+        for F_mat in flips:
+            Rc = R_init[pid] @ F_mat
+            # Linear eq. 5.9 for camera translation t alone (per camera)
+            A_t = []
+            b_t = []
+            for eid in obs_eids:
+                m0 = m0_cache[(pid, eid)]
+                ins, pn, ek = edge_map[eid]
+                p0_m, p1_m = sample_edges[(pn, ek)]
+                R_i, t_i = poses[ins]
+                for pt_m in (p0_m, p1_m):
+                    Pw = R_i @ pt_m + t_i
+                    A_t.append(m0)
+                    b_t.append(-float(m0 @ (Rc @ Pw)))
+            t_est, _, _, _ = np.linalg.lstsq(np.asarray(A_t), np.asarray(b_t), rcond=None)
+            for sgn in (1.0, -1.0):
+                tc_try = sgn * t_est
+                if (Rc @ cen + tc_try)[2] <= 50.0:
+                    continue
+                C_try = -Rc.T @ tc_try
+                err_sum = 0.0
+                for eid in obs_eids:
+                    ins, pn, ek = edge_map[eid]
+                    p0_m, p1_m = sample_edges[(pn, ek)]
+                    R_i, t_i = poses[ins]
+                    p0_w = R_i @ p0_m + t_i
+                    p1_w = R_i @ p1_m + t_i
+                    r1, r2 = facade_edge_residuals_rt(
+                        p0_w, p1_w - p0_w, Rc, C_try, f_px, cx, cy, edge_obs[pid][eid]
+                    )
+                    err_sum += r1 * r1 + r2 * r2
+                if err_sum < best_err:
+                    best_err = err_sum
+                    best_R = Rc
+                    best_t = tc_try
+        R_init[pid] = best_R
+        cam_vecs[pid] = np.array(
+            [*cv2.Rodrigues(best_R)[0].ravel(), *best_t, math.log(f_px), 0.0, 0.0],
+            dtype=float,
+        )
+
+    # Step 2 (eq. 5.9): refine all camera translations and non-scale model dims jointly
+    free = spec.free_symbols()
+    scale_free = free[1:] if len(free) > 1 else []
+    nC = len(posed)
+
+    def unpack_step2(vec: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+        ts = {pid: vec[3 * i : 3 * i + 3].copy() for i, pid in enumerate(posed)}
+        d = dict(dims0)
+        for j, sym in enumerate(scale_free):
+            d[sym] = float(math.exp(float(vec[3 * nC + j])))
+        return ts, d
+
+    def step2_res(vec: np.ndarray) -> np.ndarray:
+        ts, d = unpack_step2(vec)
+        ed_local = model.model_edges(spec, d)
+        res: list[float] = []
+        for pid in posed:
+            Rj = R_init[pid]
+            tj = ts[pid]
+            for eid in edge_obs[pid]:
+                if (pid, eid) not in m0_cache:
+                    continue
+                m0 = m0_cache[(pid, eid)]
+                ins, pn, ek = edge_map[eid]
+                p0_m, p1_m = ed_local[(pn, ek)]
+                R_i, t_i = poses[ins]
+                P_w = R_i @ p0_m + t_i
+                Q_w = R_i @ p1_m + t_i
+                res.append(float(m0 @ (Rj @ P_w + tj)))
+                res.append(float(m0 @ (Rj @ Q_w + tj)))
+        return np.asarray(res, dtype=float)
+
+    t0_guess = np.concatenate([cam_vecs[pid][3:6] for pid in posed])
+    d0_guess = [math.log(dims0[s]) for s in scale_free]
+    lo2 = np.asarray([-np.inf] * (3 * nC) + [math.log(0.2 * dims0[s]) for s in scale_free], dtype=float)
+    hi2 = np.asarray([np.inf] * (3 * nC) + [math.log(5.0 * dims0[s]) for s in scale_free], dtype=float)
+    sol2 = least_squares(step2_res, np.concatenate([t0_guess, d0_guess]), bounds=(lo2, hi2), max_nfev=300)
+    ts_fit, dims_fit = unpack_step2(sol2.x)
+
+    for pid in posed:
+        cam_vecs[pid][3:6] = ts_fit[pid]
+
+    return cam_vecs, dims_fit
+
+
+def solve_model_bundle(
+    spec: ModelSpec,
+    mark_files: Sequence[MarkFile],
+    *,
+    reference: ReferenceObject | None = None,
+    initial_cameras: Mapping[str, CameraPoseEstimate | CameraResult] | None = None,
+    initial_dims: Mapping[str, float] | None = None,
+    initial_poses: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    fix_instance_poses: bool = False,
+    fix_first_dim_for_scale: bool | None = None,
+    skip_photos: Iterable[str] = (),
+    options: BundleOptions | None = None,
+) -> ModelBundleResult:
+    """Jointly solve model dimensions, instance placements, and cameras over points and edges."""
+    opts = options or BundleOptions()
+    skip = set(skip_photos)
+    sizes, pts_obs, edge_obs, by_photo = _group_mark_files(mark_files, skip)
+    active_ref = reference.active_features() if reference is not None else {}
+
+    point_map = _match_model_points(spec, pts_obs)
+    edge_map = _match_model_edges(spec, edge_obs)
+
+    dims_start = dict(initial_dims or spec.initial_dims())
+    poses_start: dict[str, tuple[np.ndarray, np.ndarray]] = {
+        ins: (
+            (np.asarray(initial_poses[ins][0], dtype=float), np.asarray(initial_poses[ins][1], dtype=float))
+            if (initial_poses and ins in initial_poses)
+            else (np.eye(3), np.zeros(3, dtype=float))
+        )
+        for ins in spec.instances
+    }
+
+    cam_vecs: dict[str, np.ndarray] = {}
+    f_starts: dict[str, float] = {}
+    ref_posed: set[str] = set()
+
+    if initial_cameras is not None:
+        cam_vecs, f_starts, ref_posed = _seed_reference_cameras(
+            None, by_photo, pts_obs, sizes, initial_cameras
+        )
+    elif reference is not None and active_ref:
+        # Use point bundle to initialize both reference and non-reference cameras + points
+        try:
+            pb = solve_point_bundle(
+                mark_files, reference=reference, skip_photos=skip, options=opts
+            )
+            for pid, cr in pb.cameras.items():
+                cam_vecs[pid] = cr.as_vec()
+                f_starts[pid] = cr.f_start_px
+                if cr.from_reference:
+                    ref_posed.add(pid)
+            if initial_poses is None and pb.points:
+                p3 = {fid: pe.xyz for fid, pe in pb.points.items() if fid in point_map}
+                if len(p3) >= 3:
+                    mf_init = model.fit_model_to_points(spec, p3, n_starts=8)
+                    if initial_dims is None:
+                        dims_start = mf_init.dims
+                    poses_start = mf_init.poses
+        except BundleError:
+            cam_vecs, f_starts, ref_posed = _seed_reference_cameras(
+                reference, by_photo, pts_obs, sizes, None
+            )
+
+    if not cam_vecs:
+        cam_vecs, dims_est = facade_initial_estimate(
+            spec, edge_obs, sizes, instance_poses=poses_start
+        )
+        if initial_dims is None:
+            dims_start = dims_est
+        f_starts = {pid: float(math.exp(c[6])) for pid, c in cam_vecs.items()}
+
+    if not cam_vecs:
+        raise BundleError("Could not initialize any cameras for model bundle")
+
+    posed = sorted(cam_vecs)
+    c_idx_map = {pid: i for i, pid in enumerate(posed)}
+    posed_sizes = [sizes[pid] for pid in posed]
+    sc2000 = [2000.0 / max(sz) for sz in posed_sizes]
+    ref_mask = [pid in ref_posed for pid in posed]
+    f_arr = np.asarray([f_starts[pid] for pid in posed], dtype=float)
+
+    # Determine which model dimensions are free (fix one if unscaled model-only solve)
+    free_all = spec.free_symbols()
+    if fix_first_dim_for_scale is None:
+        has_metric_anchor = bool(active_ref) or (len(free_all) < len(spec.dims))
+        fix_scale_sym = (not has_metric_anchor) and len(free_all) > 0
+    else:
+        fix_scale_sym = fix_first_dim_for_scale and len(free_all) > 0
+    free_syms = free_all[1:] if fix_scale_sym else free_all
+    nD = len(free_syms)
+
+    # If no reference points anchor world frame and instance poses are free, fix instance 0 pose
+    has_ref_obs = any(fid in active_ref for pid in posed for fid in pts_obs.get(pid, {}))
+    if fix_instance_poses:
+        free_insts: list[str] = []
+    elif has_ref_obs:
+        free_insts = list(spec.instances)
+    else:
+        free_insts = list(spec.instances[1:])
+    inst_idx = {ins: i for i, ins in enumerate(free_insts)}
+    nI = len(free_insts)
+    nC = len(posed)
+
+    # Gather observations
+    ref_pt_terms: list[tuple[int, np.ndarray, np.ndarray]] = []
+    mod_pt_terms: list[tuple[int, str, str, str, np.ndarray]] = []
+    mod_edge_terms: list[tuple[int, str, str, str, tuple[np.ndarray, np.ndarray]]] = []
+
+    for pid in posed:
+        ci = c_idx_map[pid]
+        for fid, xy in sorted(pts_obs.get(pid, {}).items()):
+            if fid in active_ref:
+                ref_pt_terms.append((ci, active_ref[fid].xyz, np.asarray(xy, dtype=float)))
+            elif fid in point_map:
+                ins, pn, ft = point_map[fid]
+                mod_pt_terms.append((ci, ins, pn, ft, np.asarray(xy, dtype=float)))
+        for eid, seg in sorted(edge_obs.get(pid, {}).items()):
+            if eid in edge_map:
+                ins, pn, ek = edge_map[eid]
+                mod_edge_terms.append((ci, ins, pn, ek, seg))
+
+    if not (mod_pt_terms or mod_edge_terms):
+        raise BundleError("No model point or edge observations matched spec")
+
+    C0 = np.asarray([cam_vecs[pid] for pid in posed], dtype=float)
+    C_init = C0.copy()
+    D0 = np.asarray([math.log(dims_start[s]) for s in free_syms], dtype=float)
+    I0 = np.asarray(
+        [
+            np.concatenate(
+                [cv2.Rodrigues(poses_start[ins][0])[0].ravel(), poses_start[ins][1]]
+            )
+            for ins in free_insts
+        ],
+        dtype=float,
+    ) if nI else np.zeros((0, 6), dtype=float)
+
+    stage_rms: dict[str, tuple[float, float]] = {}
+    final_sol = None
+    final_dims = dict(dims_start)
+    final_poses = dict(poses_start)
+
+    stages = [
+        ("A_model_only", np.zeros(nC, dtype=bool)),
+        ("B_all_cams_model", np.ones(nC, dtype=bool)),
+    ]
+
+    for label, free_cam_mask in stages:
+        free_cams = np.where(free_cam_mask)[0]
+        fc_map = {int(c): i for i, c in enumerate(free_cams)}
+        nfc = len(free_cams)
+
+        def unpack(
+            vec: np.ndarray,
+        ) -> tuple[dict[str, float], dict[str, tuple[np.ndarray, np.ndarray]], np.ndarray]:
+            d = dict(dims_start)
+            for i, sym in enumerate(free_syms):
+                d[sym] = float(math.exp(float(vec[i])))
+            poses = dict(poses_start)
+            off_i = nD
+            for ins, ii in inst_idx.items():
+                pvec = vec[off_i + 6 * ii : off_i + 6 * ii + 6]
+                poses[ins] = (cv2.Rodrigues(pvec[:3])[0], pvec[3:6].copy())
+            C = C0.copy()
+            if nfc:
+                C[free_cams] = vec[nD + 6 * nI :].reshape(nfc, 9)
+            return d, poses, C
+
+        def resid(vec: np.ndarray) -> np.ndarray:
+            d, poses, C = unpack(vec)
+            pts_local = model.model_points(spec, d) if mod_pt_terms else {}
+            ed_local = model.model_edges(spec, d) if mod_edge_terms else {}
+
+            # Precompute per-camera R, C_centre, f, cx, cy once per residual evaluation
+            R_cams = [cv2.Rodrigues(C[ci, :3])[0] for ci in range(nC)]
+            C_ctrs = [-R_cams[ci].T @ C[ci, 3:6] for ci in range(nC)]
+            t_cams = [C[ci, 3:6] for ci in range(nC)]
+            f_cams = [math.exp(float(C[ci, 6])) for ci in range(nC)]
+            cx_cams = [posed_sizes[ci][0] / 2.0 + float(C[ci, 7]) for ci in range(nC)]
+            cy_cams = [posed_sizes[ci][1] / 2.0 + float(C[ci, 8]) for ci in range(nC)]
+
+            out: list[float] = []
+            # Reference point residuals
+            for ci, X_ref, xy_obs in ref_pt_terms:
+                Xc = R_cams[ci] @ X_ref + t_cams[ci]
+                if Xc[2] <= 1.0:
+                    out.extend([1e3 * sc2000[ci], 1e3 * sc2000[ci]])
+                else:
+                    u = f_cams[ci] * Xc[0] / Xc[2] + cx_cams[ci]
+                    v = f_cams[ci] * Xc[1] / Xc[2] + cy_cams[ci]
+                    out.extend([(u - float(xy_obs[0])) * sc2000[ci], (v - float(xy_obs[1])) * sc2000[ci]])
+            # Model point residuals
+            for ci, ins, pn, ft, xy_obs in mod_pt_terms:
+                R_i, t_i = poses[ins]
+                X_w = R_i @ pts_local[(pn, ft)] + t_i
+                Xc = R_cams[ci] @ X_w + t_cams[ci]
+                if Xc[2] <= 1.0:
+                    out.extend([1e3 * sc2000[ci], 1e3 * sc2000[ci]])
+                else:
+                    u = f_cams[ci] * Xc[0] / Xc[2] + cx_cams[ci]
+                    v = f_cams[ci] * Xc[1] / Xc[2] + cy_cams[ci]
+                    out.extend([(u - float(xy_obs[0])) * sc2000[ci], (v - float(xy_obs[1])) * sc2000[ci]])
+            # Facade edge residuals
+            for ci, ins, pn, ek, seg in mod_edge_terms:
+                R_i, t_i = poses[ins]
+                p0_m, p1_m = ed_local[(pn, ek)]
+                p0_w = R_i @ p0_m + t_i
+                p1_w = R_i @ p1_m + t_i
+                r1, r2 = facade_edge_residuals_rt(
+                    p0_w,
+                    p1_w - p0_w,
+                    R_cams[ci],
+                    C_ctrs[ci],
+                    f_cams[ci],
+                    cx_cams[ci],
+                    cy_cams[ci],
+                    seg,
+                    length_ref_px=opts.edge_length_ref_px,
+                )
+                out.extend([r1 * sc2000[ci], r2 * sc2000[ci]])
+
+            pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, False, opts)
+            return np.asarray(out + pri, dtype=float)
+
+        nx = nD + 6 * nI + 9 * nfc
+        n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms))
+        nr = n_obs_rows + 3 * nC
+        S = lil_matrix((nr, nx), dtype=int)
+
+        row = 0
+        for ci, _, _ in ref_pt_terms:
+            if ci in fc_map:
+                col = nD + 6 * nI + 9 * fc_map[ci]
+                S[row : row + 2, col : col + 9] = 1
+            row += 2
+        for ci, ins, _, _, _ in mod_pt_terms:
+            if nD:
+                S[row : row + 2, :nD] = 1
+            if ins in inst_idx:
+                icol = nD + 6 * inst_idx[ins]
+                S[row : row + 2, icol : icol + 6] = 1
+            if ci in fc_map:
+                col = nD + 6 * nI + 9 * fc_map[ci]
+                S[row : row + 2, col : col + 9] = 1
+            row += 2
+        for ci, ins, _, _, _ in mod_edge_terms:
+            if nD:
+                S[row : row + 2, :nD] = 1
+            if ins in inst_idx:
+                icol = nD + 6 * inst_idx[ins]
+                S[row : row + 2, icol : icol + 6] = 1
+            if ci in fc_map:
+                col = nD + 6 * nI + 9 * fc_map[ci]
+                S[row : row + 2, col : col + 9] = 1
+            row += 2
+        for ci in range(nC):
+            if ci in fc_map:
+                col = nD + 6 * nI + 9 * fc_map[ci]
+                S[row : row + 3, col : col + 9] = 1
+            row += 3
+
+        x0 = np.concatenate(
+            [D0, I0.ravel() if nI else np.zeros(0), C0[free_cams].ravel() if nfc else np.zeros(0)]
+        )
+        lo_c, hi_c = _camera_bounds([posed_sizes[c] for c in free_cams], opts)
+        lo = np.asarray(
+            [math.log(1e-3)] * nD + [-np.inf] * (6 * nI) + lo_c, dtype=float
+        )
+        hi = np.asarray(
+            [math.log(1e6)] * nD + [np.inf] * (6 * nI) + hi_c, dtype=float
+        )
+
+        r0 = resid(x0)
+        sol = least_squares(
+            resid,
+            x0,
+            jac_sparsity=S.tocsr(),
+            bounds=(lo, hi),
+            loss=opts.loss,
+            f_scale=opts.f_scale,
+            max_nfev=opts.max_nfev,
+            x_scale="jac",
+            method="trf",
+        )
+        final_dims, final_poses, C0 = unpack(sol.x)
+        D0 = np.asarray([math.log(final_dims[s]) for s in free_syms], dtype=float)
+        if nI:
+            I0 = np.asarray(
+                [
+                    np.concatenate(
+                        [cv2.Rodrigues(final_poses[ins][0])[0].ravel(), final_poses[ins][1]]
+                    )
+                    for ins in free_insts
+                ],
+                dtype=float,
+            )
+        r1 = resid(sol.x)
+        rms0 = float(math.sqrt(float(np.mean(r0[:n_obs_rows] ** 2))))
+        rms1 = float(math.sqrt(float(np.mean(r1[:n_obs_rows] ** 2))))
+        stage_rms[label] = (rms0, rms1)
+        final_sol = sol
+
+    # Compute statistical sd and identifiability for free dimensions
+    sd_out: dict[str, float] = {}
+    warnings: list[str] = []
+    if final_sol is not None and final_sol.jac is not None and nD > 0:
+        J = (
+            final_sol.jac.toarray()
+            if hasattr(final_sol.jac, "toarray")
+            else np.asarray(final_sol.jac, dtype=float)
+        )
+        dof = max(len(final_sol.fun) - len(final_sol.x), 1)
+        s2 = 2.0 * float(final_sol.cost) / dof
+        for i, sym in enumerate(free_syms):
+            col = J[:, i]
+            col_norm = float(np.linalg.norm(col))
+            if J.shape[1] > 1:
+                other = np.delete(J, i, axis=1)
+                coeff, _, _, _ = np.linalg.lstsq(other, col, rcond=None)
+                perp_norm = float(np.linalg.norm(col - other @ coeff))
+            else:
+                perp_norm = col_norm
+            if col_norm < 1e-8 or perp_norm <= 1e-6 * max(col_norm, 1.0):
+                sd_out[sym] = math.inf
+                warnings.append(f"Dimension {sym!r} is NOT determined by the bundle.")
+            else:
+                sd_out[sym] = float(final_dims[sym] * math.sqrt(s2) / perp_norm)
+
+    # Per-category final RMS diagnostics
+    pts_final = model.model_points(spec, final_dims) if mod_pt_terms else {}
+    ed_final = model.model_edges(spec, final_dims) if mod_edge_terms else {}
+    pt_err2: list[float] = []
+    ed_err2: list[float] = []
+    per_cam_err2: dict[int, list[float]] = {ci: [] for ci in range(nC)}
+
+    for ci, X_ref, xy_obs in ref_pt_terms:
+        w, h = posed_sizes[ci]
+        q, _ = _project_cam_vec(C0[ci], X_ref.reshape(1, 3), w, h)
+        d2 = float(np.sum(((q[0] - xy_obs) * sc2000[ci]) ** 2))
+        pt_err2.append(d2)
+        per_cam_err2[ci].append(d2)
+    for ci, ins, pn, ft, xy_obs in mod_pt_terms:
+        w, h = posed_sizes[ci]
+        R_i, t_i = final_poses[ins]
+        X_w = R_i @ pts_final[(pn, ft)] + t_i
+        q, _ = _project_cam_vec(C0[ci], X_w.reshape(1, 3), w, h)
+        d2 = float(np.sum(((q[0] - xy_obs) * sc2000[ci]) ** 2))
+        pt_err2.append(d2)
+        per_cam_err2[ci].append(d2)
+    for ci, ins, pn, ek, seg in mod_edge_terms:
+        w, h = posed_sizes[ci]
+        R_i, t_i = final_poses[ins]
+        p0_m, p1_m = ed_final[(pn, ek)]
+        p0_w = R_i @ p0_m + t_i
+        p1_w = R_i @ p1_m + t_i
+        r1, r2 = facade_edge_residuals(
+            p0_w, p1_w - p0_w, C0[ci], seg, w, h, length_ref_px=opts.edge_length_ref_px
+        )
+        d2 = float((r1 * sc2000[ci]) ** 2 + (r2 * sc2000[ci]) ** 2)
+        ed_err2.append(d2)
+        per_cam_err2[ci].append(d2)
+
+    cam_results: dict[str, CameraResult] = {}
+    for ci, pid in enumerate(posed):
+        w, h = sizes[pid]
+        errs = per_cam_err2[ci]
+        cam_results[pid] = CameraResult(
+            photo_id=pid,
+            width=w,
+            height=h,
+            rvec=C0[ci, :3].copy(),
+            t=C0[ci, 3:6].copy(),
+            f_px=float(math.exp(float(C0[ci, 6]))),
+            f_start_px=float(f_starts[pid]),
+            pp_offset=(float(C0[ci, 7]), float(C0[ci, 8])),
+            rms_px2000=float(math.sqrt(float(np.mean(errs)))) if errs else 0.0,
+            n_obs=len(errs),
+            from_reference=(pid in ref_posed),
+        )
+
+    return ModelBundleResult(
+        dims=final_dims,
+        sd=sd_out,
+        poses=final_poses,
+        cameras=cam_results,
+        stage_rms_px2000=stage_rms,
+        point_rms_px2000=float(math.sqrt(float(np.mean(pt_err2)))) if pt_err2 else None,
+        edge_rms_px2000=float(math.sqrt(float(np.mean(ed_err2)))) if ed_err2 else None,
+        warnings=warnings,
+    )
