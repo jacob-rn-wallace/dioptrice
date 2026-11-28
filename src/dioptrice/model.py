@@ -352,18 +352,43 @@ def feature_local(
     return face_vector(feat) * s / 2.0
 
 
+def _normalize_pose(
+    pose: tuple[np.ndarray, np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Validate and normalize ``pose = (R_or_rvec, t)`` into ``(3x3 R, 3-vec t)``."""
+    if pose is None:
+        return None
+    rot_raw = np.asarray(pose[0], dtype=float)
+    t = np.asarray(pose[1], dtype=float).reshape(-1)
+    if t.shape != (3,):
+        raise ModelError(f"Pose translation must have 3 elements, got shape {np.asarray(pose[1]).shape}")
+    if rot_raw.shape == (3, 3):
+        R = rot_raw
+    elif rot_raw.shape in ((3,), (3, 1), (1, 3)):
+        R = cv2.Rodrigues(rot_raw.reshape(3))[0]
+    else:
+        raise ModelError(
+            f"Pose rotation must be a (3, 3) matrix or (3,) Rodrigues vector, got shape {rot_raw.shape}"
+        )
+    return R, t
+
+
 def model_points(
     spec: ModelSpec,
     dims: Mapping[str, float],
     pose: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[tuple[str, str], np.ndarray]:
-    """Evaluate 3D coordinates (mm) for every ``(primitive, feature)`` in ``spec``."""
+    """Evaluate 3D coordinates (mm) for every ``(primitive, feature)`` in ``spec``.
+
+    ``pose`` may be ``(R_3x3, t_3)`` or ``(rvec_3, t_3)``.
+    """
+    norm_pose = _normalize_pose(pose)
     frames = primitive_frames(spec, dims)
     out: dict[tuple[str, str], np.ndarray] = {}
     for pn, ft in spec.features:
         R, t = frames[pn]
         X = R @ feature_local(spec, dims, pn, ft) + t
-        out[(pn, ft)] = X if pose is None else pose[0] @ X + pose[1]
+        out[(pn, ft)] = X if norm_pose is None else norm_pose[0] @ X + norm_pose[1]
     return out
 
 
@@ -372,13 +397,17 @@ def model_edges(
     dims: Mapping[str, float],
     pose: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[tuple[str, str], tuple[np.ndarray, np.ndarray]]:
-    """Evaluate 3D segment endpoints (mm) for box edges and cylinder meridian lines."""
+    """Evaluate 3D segment endpoints (mm) for box edges and cylinder meridian lines.
+
+    ``pose`` may be ``(R_3x3, t_3)`` or ``(rvec_3, t_3)``.
+    """
+    norm_pose = _normalize_pose(pose)
     frames = primitive_frames(spec, dims)
     out: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
 
     def xform(R: np.ndarray, t: np.ndarray, local: np.ndarray) -> np.ndarray:
         X = R @ local + t
-        return X if pose is None else pose[0] @ X + pose[1]
+        return X if norm_pose is None else norm_pose[0] @ X + norm_pose[1]
 
     for pn, prim in spec.primitives.items():
         R, t = frames[pn]

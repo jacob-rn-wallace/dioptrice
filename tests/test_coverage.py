@@ -126,3 +126,63 @@ def test_three_empty_states_and_multiplane_pose():
         assert out_html.exists()
         assert (d / "thumbs" / "p1.jpg").exists()
         assert "thumbs/p1.jpg" in doc
+
+
+def test_coverage_edge_exclusion_exact_ids_and_prefixes():
+    mf = marks.load_mark_file(
+        {
+            "photo": "p1.jpg",
+            "set": "parts",
+            "width": 1000,
+            "height": 800,
+            "points": {
+                "UP_0": {"x": 10, "y": 10, "visible": True},
+                "UP_1": {"x": 20, "y": 10, "visible": True},
+                "SP_0": {"x": 30, "y": 10, "visible": True},
+                "LOW_0": {"x": 40, "y": 10, "visible": True},
+                "LOW_0_EXTRA": {"x": 50, "y": 10, "visible": True},
+            },
+            "edges": {
+                "UP_EDGE": {
+                    "points": [{"x": 10, "y": 10}, {"x": 50, "y": 50}],
+                    "visible": True,
+                }
+            },
+        }
+    )
+    groups = [
+        coverage.FeatureGroupSpec(
+            name="UP_PTS_ONLY",
+            feature_set="parts",
+            max_count=4,
+            prefix="UP_",
+            include_edges=False,
+        ),
+        coverage.FeatureGroupSpec(
+            name="UP_AND_SP",
+            feature_set="parts",
+            max_count=6,
+            prefixes=("UP_", "SP_"),
+            include_edges=False,
+        ),
+        coverage.FeatureGroupSpec(
+            name="EXACT_LOW",
+            feature_set="parts",
+            max_count=1,
+            exact_ids=frozenset({"LOW_0"}),
+            include_edges=False,
+        ),
+        coverage.FeatureGroupSpec(
+            name="EDGES_ONLY",
+            feature_set="parts",
+            max_count=2,
+            include_points=False,
+            include_edges=True,
+        ),
+    ]
+    tbl = coverage.summarize_coverage([mf], groups=groups)
+    row = tbl.rows[0]
+    assert row.cells["UP_PTS_ONLY"].placed == 2
+    assert row.cells["UP_AND_SP"].placed == 3
+    assert row.cells["EXACT_LOW"].placed == 1
+    assert row.cells["EDGES_ONLY"].placed == 1

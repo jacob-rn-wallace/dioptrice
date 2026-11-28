@@ -17,31 +17,151 @@ from dioptrice import bundle, checks, coverage, dedupe, marks, model, refobj
 from dioptrice.marker import serve_marker
 
 
+def _mark_attr(mf: marks.MarkFile, key: str) -> str | None:
+    if key == "camera":
+        return mf.camera
+    if key == "hardware":
+        return mf.hardware
+    if key == "set":
+        return mf.feature_set
+    val = mf.metadata.get(key)
+    return str(val) if val is not None else None
+
+
+def _parse_set_filters(specs: Sequence[str]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for spec in specs:
+        if ":" not in spec:
+            raise ValueError(f"Expected SET:KEY=VAL[,KEY2=VAL2], got {spec!r}")
+        fset, kvs = spec.split(":", 1)
+        kv_map = out.setdefault(fset, {})
+        for item in kvs.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" not in item:
+                raise ValueError(f"Expected KEY=VAL in --filter-set, got {item!r}")
+            k, v = item.split("=", 1)
+            kv_map[k.strip()] = v.strip()
+    return out
+
+
+def _parse_keep_prefixes_if(
+    specs: Sequence[str],
+) -> list[tuple[str, str, str, tuple[str, ...]]]:
+    rules: list[tuple[str, str, str, tuple[str, ...]]] = []
+    for spec in specs:
+        parts = spec.split(":", 2)
+        if len(parts) != 3 or "=" not in parts[1]:
+            raise ValueError(
+                f"Expected SET:KEY=VAL:P1[,P2...] in --keep-prefixes-if, got {spec!r}"
+            )
+        fset, cond, prefs_raw = parts
+        key, val = cond.split("=", 1)
+        prefs = tuple(p.strip() for p in prefs_raw.split(",") if p.strip())
+        if not prefs:
+            raise ValueError(f"No prefixes specified in --keep-prefixes-if: {spec!r}")
+        rules.append((fset, key.strip(), val.strip(), prefs))
+    return rules
+
+
 def _load_marks_from_paths(
     paths: Sequence[str],
     *,
+    id_prefix_by_set: bool = False,
     camera: str | None = None,
     hardware: str | None = None,
+    strict_metadata: bool = False,
+    set_filters: Sequence[str] = (),
+    keep_prefixes_if: Sequence[str] = (),
 ) -> list[marks.MarkFile]:
     loaded: list[marks.MarkFile] = []
     for raw in paths:
         p = Path(raw)
         if p.is_dir():
             fset = p.name[:-6] if p.name.endswith("-marks") else None
-            loaded.extend(marks.load_mark_directory(p, feature_set=fset).values())
+            if id_prefix_by_set and fset is not None:
+                loaded.extend(
+                    marks.load_mark_directory(
+                        p, feature_set=fset, id_prefix=fset
+                    ).values()
+                )
+            else:
+                dir_mfs = list(marks.load_mark_directory(p, feature_set=fset).values())
+                if id_prefix_by_set:
+                    dir_mfs = [
+                        marks.load_mark_file(
+                            mf.path, feature_set=mf.feature_set, id_prefix=mf.feature_set
+                        )
+                        if mf.path is not None
+                        else mf
+                        for mf in dir_mfs
+                    ]
+                loaded.extend(dir_mfs)
         elif p.is_file():
-            loaded.append(marks.load_mark_file(p))
+            mf = marks.load_mark_file(p)
+            if id_prefix_by_set:
+                mf = marks.load_mark_file(
+                    p, feature_set=mf.feature_set, id_prefix=mf.feature_set
+                )
+            loaded.append(mf)
         else:
             raise FileNotFoundError(f"Mark path not found: {p}")
-    return marks.filter_marks(loaded, camera=camera, hardware=hardware, require_size=True)
+
+    set_map = _parse_set_filters(set_filters)
+    keep_rules = _parse_keep_prefixes_if(keep_prefixes_if)
+
+    def _pred(mf: marks.MarkFile) -> bool:
+        if not strict_metadata:
+            if camera is not None and mf.camera is not None and mf.camera != camera:
+                return False
+            if hardware is not None and mf.hardware is not None and mf.hardware != hardware:
+                return False
+        conds = set_map.get(mf.feature_set)
+        if conds:
+            for k, expected in conds.items():
+                if _mark_attr(mf, k) != expected:
+                    return False
+        return True
+
+    filtered = marks.filter_marks(
+        loaded,
+        camera=camera if strict_metadata else None,
+        hardware=hardware if strict_metadata else None,
+        require_size=True,
+        predicate=_pred,
+    )
+    if not keep_rules:
+        return filtered
+
+    masked: list[marks.MarkFile] = []
+    for mf in filtered:
+        cur = mf
+        for fset, key, val, prefs in keep_rules:
+            if cur.feature_set == fset and _mark_attr(cur, key) == val:
+                cur = marks.filter_mark_features(cur, keep_prefixes=prefs)
+        masked.append(cur)
+    return masked
 
 
-def _find_images(image_dir: Path) -> dict[str, Path]:
+def _find_images(
+    image_dir: Path,
+    *,
+    allowed_stems: set[str] | None = None,
+    skip_dirs: tuple[str, ...] = ("coverage-thumbs", "thumbs", "work", "renders"),
+) -> dict[str, Path]:
     exts = {".jpg", ".jpeg", ".png"}
     out: dict[str, Path] = {}
+    skip_set = set(skip_dirs)
     for p in sorted(image_dir.rglob("*")):
-        if p.is_file() and p.suffix.lower() in exts and "coverage-thumbs" not in p.parts:
-            out.setdefault(p.stem, p)
+        if not p.is_file() or p.suffix.lower() not in exts:
+            continue
+        rel_dirs = p.relative_to(image_dir).parts[:-1]
+        if any(part.startswith(".") or part in skip_set for part in rel_dirs):
+            continue
+        if allowed_stems is not None and p.stem not in allowed_stems:
+            continue
+        out.setdefault(p.stem, p)
     return out
 
 
@@ -85,11 +205,33 @@ def _cmd_marker(args: argparse.Namespace) -> int:
 
 
 def _cmd_dedupe(args: argparse.Namespace) -> int:
-    mfs = _load_marks_from_paths(args.marks)
-    img_paths = _find_images(Path(args.images)) if args.images else None
+    mfs = _load_marks_from_paths(
+        args.marks,
+        id_prefix_by_set=args.id_prefix_by_set,
+    )
+    allowed_stems = None if args.all_images else {mf.photo_id for mf in mfs}
+    img_paths = (
+        _find_images(Path(args.images), allowed_stems=allowed_stems)
+        if args.images
+        else None
+    )
+    downrank = tuple(args.downrank_path or ())
+    source_priority = None
+    if downrank and img_paths is not None:
+
+        def _prio(pid: str) -> int:
+            p = img_paths.get(pid)
+            if p is None:
+                return 0
+            s = p.as_posix()
+            return 1 if any(tok in s for tok in downrank) else 0
+
+        source_priority = _prio
+
     groups = dedupe.find_duplicates(
         mark_files=mfs,
         image_paths=img_paths,
+        source_priority=source_priority,
         use_images=(not args.no_images and img_paths is not None),
         min_inliers=args.min_inliers,
     )
@@ -115,7 +257,10 @@ def _cmd_dedupe(args: argparse.Namespace) -> int:
 
 
 def _cmd_coverage(args: argparse.Namespace) -> int:
-    mfs = _load_marks_from_paths(args.marks)
+    mfs = _load_marks_from_paths(
+        args.marks,
+        id_prefix_by_set=args.id_prefix_by_set,
+    )
     ref = refobj.load_reference_object(args.ref) if args.ref else None
     dups: dict[str, str] = {}
     if args.dupes:
@@ -132,7 +277,13 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
     else:
         print(md)
     if args.html_out:
-        imgs = _find_images(Path(args.images)) if args.images else None
+        imgs = (
+            _find_images(
+                Path(args.images), allowed_stems={mf.photo_id for mf in mfs}
+            )
+            if args.images
+            else None
+        )
         coverage.render_html(
             tbl,
             image_paths=imgs,
@@ -143,14 +294,25 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
 
 
 def _cmd_solve(args: argparse.Namespace) -> int:
-    mfs = _load_marks_from_paths(args.marks, camera=args.camera, hardware=args.hardware)
+    mfs = _load_marks_from_paths(
+        args.marks,
+        id_prefix_by_set=args.id_prefix_by_set,
+        camera=args.camera,
+        hardware=args.hardware,
+        strict_metadata=args.strict_metadata,
+        set_filters=args.filter_set,
+        keep_prefixes_if=args.keep_prefixes_if,
+    )
     ref = refobj.load_reference_object(args.ref) if args.ref else None
     skip: set[str] = set()
     if args.dupes:
         raw = json.loads(Path(args.dupes).read_text(encoding="utf-8"))
         skip = {c["photo"] for g in raw for c in g.get("copies", [])}
 
-    pt_res = bundle.solve_point_bundle(mfs, reference=ref, skip_photos=skip)
+    opts = bundle.BundleOptions(qualify_ids=args.qualify_ids)
+    pt_res = bundle.solve_point_bundle(
+        mfs, reference=ref, skip_photos=skip, options=opts
+    )
 
     chk_specs: list[checks.CheckSpec] = []
     if ref is not None:
@@ -159,11 +321,14 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         chk_specs.extend(_load_checks_json(Path(args.checks)))
     chk_results = checks.evaluate_checks(pt_res, chk_specs) if chk_specs else []
     cam_rep = checks.camera_residual_report(pt_res)
-    worst_obs = checks.observation_outliers(pt_res, mfs, reference=ref)
+    worst_obs = checks.observation_outliers(
+        pt_res, mfs, reference=ref, qualify_ids=args.qualify_ids
+    )
     print(checks.format_report(pt_res, chk_results, cam_rep, worst_obs))
 
     out_payload: dict[str, object] = {
         "overall_rms_px2000": pt_res.overall_rms_px2000,
+        "overall_component_rms_px2000": pt_res.overall_component_rms_px2000,
         "points": {k: [float(v) for v in pe.xyz] for k, pe in pt_res.points.items()},
         "sd": {
             k: [float(v) for v in pe.sd_xyz]
@@ -200,7 +365,9 @@ def _cmd_solve(args: argparse.Namespace) -> int:
 
     if args.model:
         spec = model.load_model_spec(args.model)
-        mod_res = bundle.solve_model_bundle(spec, mfs, reference=ref, skip_photos=skip)
+        mod_res = bundle.solve_model_bundle(
+            spec, mfs, reference=ref, skip_photos=skip, options=opts
+        )
         out_payload["model"] = {
             "dims": mod_res.dims,
             "sd": mod_res.sd,
@@ -254,6 +421,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dd.add_argument("marks", nargs="+")
     p_dd.add_argument("--images", default=None)
     p_dd.add_argument("--no-images", action="store_true")
+    p_dd.add_argument("--all-images", action="store_true")
+    p_dd.add_argument("--downrank-path", action="append", default=[])
+    p_dd.add_argument("--id-prefix-by-set", action="store_true")
     p_dd.add_argument("--min-inliers", type=int, default=60)
     p_dd.add_argument("--out", default=None)
     p_dd.set_defaults(func=_cmd_dedupe)
@@ -264,6 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cov.add_argument("--dupes", default=None)
     p_cov.add_argument("--images", default=None)
     p_cov.add_argument("--thumb-dir", default=None)
+    p_cov.add_argument("--id-prefix-by-set", action="store_true")
     p_cov.add_argument("--md-out", default=None)
     p_cov.add_argument("--html-out", default=None)
     p_cov.set_defaults(func=_cmd_coverage)
@@ -276,6 +447,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sol.add_argument("--checks", default=None)
     p_sol.add_argument("--camera", default=None)
     p_sol.add_argument("--hardware", default=None)
+    p_sol.add_argument("--strict-metadata", action="store_true")
+    p_sol.add_argument("--filter-set", action="append", default=[])
+    p_sol.add_argument("--keep-prefixes-if", action="append", default=[])
+    p_sol.add_argument("--id-prefix-by-set", action="store_true")
+    p_sol.add_argument("--qualify-ids", action="store_true")
     p_sol.add_argument("--out", default=None)
     p_sol.set_defaults(func=_cmd_solve)
 

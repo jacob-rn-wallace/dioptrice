@@ -103,6 +103,8 @@ class MarkFile:
     points: dict[str, PointMark] = field(default_factory=dict)
     edges: dict[str, EdgeMark] = field(default_factory=dict)
     states: dict[str, FeatureState] = field(default_factory=dict)
+    point_states: dict[str, FeatureState] = field(default_factory=dict)
+    edge_states: dict[str, FeatureState] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     path: Path | None = None
 
@@ -117,11 +119,37 @@ class MarkFile:
         """Return the decision state of ``feature_id`` in this file."""
         return self.states.get(feature_id, FeatureState.NEVER_OPENED)
 
-    def tally(self, prefix: str = "") -> dict[str, int]:
-        """Count features matching ``prefix`` by state."""
+    def tally(
+        self,
+        prefix: str = "",
+        *,
+        include_points: bool = True,
+        include_edges: bool = True,
+        exact_ids: frozenset[str] | None = None,
+        prefixes: tuple[str, ...] = (),
+    ) -> dict[str, int]:
+        """Count features matching filters by state.
+
+        By default counts both points and edges for backward compatibility; pass
+        ``include_edges=False`` to count point marks only.
+        """
         counts = {s.value: 0 for s in FeatureState if s is not FeatureState.NEVER_OPENED}
         counts["present"] = 0
-        for fid, st in self.states.items():
+
+        if self.point_states or self.edge_states:
+            source_items: list[tuple[str, FeatureState]] = []
+            if include_points:
+                source_items.extend(self.point_states.items())
+            if include_edges:
+                source_items.extend(self.edge_states.items())
+        else:
+            source_items = list(self.states.items())
+
+        for fid, st in source_items:
+            if exact_ids is not None and fid not in exact_ids:
+                continue
+            if prefixes and not any(fid.startswith(p) for p in prefixes):
+                continue
             if prefix and not fid.startswith(prefix):
                 continue
             counts["present"] += 1
@@ -217,11 +245,19 @@ _KNOWN_FILE_KEYS = frozenset(
 )
 
 
+def scoped_feature_id(prefix: str, feature_id: str) -> str:
+    """Return ``f'{prefix}:{feature_id}'`` unless ``feature_id`` already carries a scope."""
+    if not prefix or ":" in feature_id:
+        return feature_id
+    return f"{prefix}:{feature_id}"
+
+
 def parse_mark_dict(
     data: Mapping[str, Any],
     *,
     photo_id: str | None = None,
     feature_set: str | None = None,
+    id_prefix: str | None = None,
     path: Path | None = None,
 ) -> MarkFile:
     """Parse an in-memory mark JSON dictionary into a ``MarkFile``."""
@@ -246,17 +282,25 @@ def parse_mark_dict(
     points: dict[str, PointMark] = {}
     edges: dict[str, EdgeMark] = {}
     states: dict[str, FeatureState] = {}
+    point_states: dict[str, FeatureState] = {}
+    edge_states: dict[str, FeatureState] = {}
 
     def _ingest_mapping(raw_map: Any, force_edge: bool) -> None:
         if raw_map is None:
             return
         if not isinstance(raw_map, Mapping):
             raise MarkError("Feature section must be a JSON object")
-        for fid, entry in raw_map.items():
+        for raw_fid, entry in raw_map.items():
             if not isinstance(entry, Mapping):
-                raise MarkError(f"Feature {fid!r} must map to a JSON object")
+                raise MarkError(f"Feature {raw_fid!r} must map to a JSON object")
+            fid = scoped_feature_id(id_prefix or "", str(raw_fid))
             state, geom = classify_entry(entry, force_edge=force_edge)
+            is_edge_entry = force_edge or ("points" in entry and entry["points"] is not None)
             states[fid] = state
+            if is_edge_entry:
+                edge_states[fid] = state
+            else:
+                point_states[fid] = state
             if state is FeatureState.PLACED and geom is not None:
                 extra = {k: v for k, v in entry.items() if k not in _KNOWN_ENTRY_KEYS}
                 group = entry.get("group")
@@ -283,6 +327,8 @@ def parse_mark_dict(
         points=points,
         edges=edges,
         states=states,
+        point_states=point_states,
+        edge_states=edge_states,
         metadata=metadata,
         path=path,
     )
@@ -293,14 +339,19 @@ def load_mark_file(
     *,
     photo_id: str | None = None,
     feature_set: str | None = None,
+    id_prefix: str | None = None,
 ) -> MarkFile:
     """Load and validate a mark file from a JSON path or mapping."""
     if isinstance(source, Mapping):
-        return parse_mark_dict(source, photo_id=photo_id, feature_set=feature_set)
+        return parse_mark_dict(
+            source, photo_id=photo_id, feature_set=feature_set, id_prefix=id_prefix
+        )
     path = Path(source)
     with path.open("r", encoding="utf-8") as fh:
         data = json.load(fh)
-    return parse_mark_dict(data, photo_id=photo_id, feature_set=feature_set, path=path)
+    return parse_mark_dict(
+        data, photo_id=photo_id, feature_set=feature_set, id_prefix=id_prefix, path=path
+    )
 
 
 def save_mark_file(mark_file: MarkFile, path: str | os.PathLike[str]) -> Path:
@@ -368,6 +419,7 @@ def load_mark_directory(
     directory: str | os.PathLike[str],
     *,
     feature_set: str | None = None,
+    id_prefix: str | None = None,
     pattern: str = "*.json",
 ) -> dict[str, MarkFile]:
     """Load every mark JSON matching ``pattern`` in ``directory``, keyed by ``photo_id``."""
@@ -378,7 +430,7 @@ def load_mark_directory(
     for path in sorted(root.glob(pattern)):
         if not path.is_file():
             continue
-        mf = load_mark_file(path, feature_set=feature_set)
+        mf = load_mark_file(path, feature_set=feature_set, id_prefix=id_prefix)
         if mf.photo_id in out:
             raise MarkConsistencyError(
                 f"Duplicate mark files for photo {mf.photo_id!r} in {root}"
@@ -439,6 +491,47 @@ def filter_marks(
             continue
         kept.append(mf)
     return kept
+
+
+def filter_mark_features(
+    mark_file: MarkFile,
+    *,
+    keep_prefixes: Sequence[str] = (),
+    exclude_prefixes: Sequence[str] = (),
+) -> MarkFile:
+    """Return a shallow copy of ``mark_file`` keeping only points/edges matching prefix rules."""
+    if not keep_prefixes and not exclude_prefixes:
+        return mark_file
+
+    def _keep(fid: str) -> bool:
+        bare = fid.split(":", 1)[1] if ":" in fid else fid
+        if keep_prefixes and not (
+            any(fid.startswith(p) for p in keep_prefixes)
+            or any(bare.startswith(p) for p in keep_prefixes)
+        ):
+            return False
+        if exclude_prefixes and (
+            any(fid.startswith(p) for p in exclude_prefixes)
+            or any(bare.startswith(p) for p in exclude_prefixes)
+        ):
+            return False
+        return True
+
+    return MarkFile(
+        photo_id=mark_file.photo_id,
+        feature_set=mark_file.feature_set,
+        width=mark_file.width,
+        height=mark_file.height,
+        camera=mark_file.camera,
+        hardware=mark_file.hardware,
+        points={k: v for k, v in mark_file.points.items() if _keep(k)},
+        edges={k: v for k, v in mark_file.edges.items() if _keep(k)},
+        states=dict(mark_file.states),
+        point_states=dict(mark_file.point_states),
+        edge_states=dict(mark_file.edge_states),
+        metadata=dict(mark_file.metadata),
+        path=mark_file.path,
+    )
 
 
 def feature_state(mark_file: MarkFile | None, feature_id: str) -> FeatureState:

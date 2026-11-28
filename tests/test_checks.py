@@ -87,3 +87,78 @@ def test_leave_one_out_checks():
     assert len(loo) == 2
     for row in loo:
         assert abs(row.check_deltas_mm[chk_name]) < 3.0
+
+
+def test_check_result_carries_tolerance_mm_and_qualify_ids():
+    scene = synthetic.make_synthetic_scene(
+        seed=64, n_cameras=7, n_boxes=1, noise_px=0.5, focal_range=(1100.0, 3000.0)
+    )
+    ref = refobj.ReferenceObject(
+        name="plate",
+        features={
+            f"setref:{k.replace(':', '_')}": refobj.ReferenceFeature(
+                id=f"setref:{k.replace(':', '_')}", xyz=np.asarray(v, dtype=float)
+            )
+            for k, v in scene.reference_points.items()
+        },
+    )
+    mfs = []
+    for idx, c in enumerate(scene.cameras):
+        obs_c = scene.observations[c.name]
+        ref_pts = {
+            k.replace(":", "_"): v
+            for k, v in obs_c["points"].items()
+            if k in scene.reference_points
+        }
+        obj_pts = {
+            k.replace(":", "_"): dict(v)
+            for k, v in obs_c["points"].items()
+            if k not in scene.reference_points
+        }
+        if idx == 1 and "OBJ_B0_c+++" in obj_pts and obj_pts["OBJ_B0_c+++"].get("visible"):
+            obj_pts["OBJ_B0_c+++"]["x"] += 35.0
+        mfs.append(
+            marks.load_mark_file(
+                {"width": c.width, "height": c.height, "points": ref_pts},
+                photo_id=c.name,
+                feature_set="setref",
+            )
+        )
+        mfs.append(
+            marks.load_mark_file(
+                {"width": c.width, "height": c.height, "points": obj_pts},
+                photo_id=c.name,
+                feature_set="setobj",
+            )
+        )
+
+    res = bundle.solve_point_bundle(
+        mfs, reference=ref, options=bundle.BundleOptions(qualify_ids=True)
+    )
+    chk_name, (k0, k1, expected) = next(iter(scene.heldout_checks.items()))
+    specs = [
+        checks.CheckSpec(
+            name=chk_name,
+            point_a=f"setobj:{k0.replace(':', '_')}",
+            point_b=f"setobj:{k1.replace(':', '_')}",
+            expected_mm=expected,
+            tolerance_mm=3.5,
+        ),
+        checks.CheckSpec(
+            name="missing",
+            point_a="setobj:NO_SUCH_A",
+            point_b="setobj:NO_SUCH_B",
+            expected_mm=100.0,
+            tolerance_mm=1.25,
+        ),
+    ]
+    out = checks.evaluate_checks(res, specs, max_sigmas=4.0)
+    assert out[0].tolerance_mm == 3.5
+    assert out[0].passed is True
+    assert out[1].tolerance_mm == 1.25
+    assert out[1].passed is None
+
+    outliers = checks.observation_outliers(
+        res, mfs, reference=ref, qualify_ids=True, threshold_px2000=10.0
+    )
+    assert outliers and outliers[0].feature_id == "setobj:OBJ_B0_c+++"

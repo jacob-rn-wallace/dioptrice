@@ -20,7 +20,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
-from dioptrice import bundle, refobj
+from dioptrice import bundle, marks, refobj
 from dioptrice.bundle import BundleOptions, ModelBundleResult, PointBundleResult
 from dioptrice.marks import MarkFile
 from dioptrice.refobj import ReferenceObject
@@ -54,6 +54,7 @@ class CheckResult:
     passed: bool | None
     source: str
     tier: str
+    tolerance_mm: float | None = None
     n_views: tuple[int, int] | None = None
     min_ray_angle_deg: float | None = None
     warnings: list[str] = field(default_factory=list)
@@ -167,6 +168,7 @@ def evaluate_checks(
                     passed=None,
                     source=spec.source,
                     tier=spec.tier,
+                    tolerance_mm=spec.tolerance_mm,
                     warnings=["One or both endpoints were not solved in the bundle."],
                 )
             )
@@ -205,6 +207,7 @@ def evaluate_checks(
                 passed=passed,
                 source=spec.source,
                 tier=spec.tier,
+                tolerance_mm=spec.tolerance_mm,
                 n_views=n_views,
                 min_ray_angle_deg=min_ang,
                 warnings=warns,
@@ -257,6 +260,7 @@ def observation_outliers(
     reference: ReferenceObject | None = None,
     top_k: int = 15,
     threshold_px2000: float | None = None,
+    qualify_ids: bool = False,
 ) -> list[ObservationResidual]:
     """Rank individual point observations by 2000-px-scaled reprojection error."""
     active_ref = reference.active_features() if reference is not None else {}
@@ -268,10 +272,11 @@ def observation_outliers(
             continue
         sc2000 = 2000.0 / max(cam.width, cam.height)
         for fid, pm in mf.points.items():
-            if fid in active_ref:
-                X = active_ref[fid].xyz
-            elif fid in bundle_result.points:
-                X = bundle_result.points[fid].xyz
+            lookup_id = marks.scoped_feature_id(mf.feature_set, fid) if qualify_ids else fid
+            if lookup_id in active_ref:
+                X = active_ref[lookup_id].xyz
+            elif lookup_id in bundle_result.points:
+                X = bundle_result.points[lookup_id].xyz
             else:
                 continue
             q, z = refobj.project_pinhole(
@@ -295,7 +300,7 @@ def observation_outliers(
             obs_list.append(
                 ObservationResidual(
                     photo_id=mf.photo_id,
-                    feature_id=fid,
+                    feature_id=lookup_id,
                     error_px2000=err_2000,
                     error_px=err_px,
                     dx_px=dx,

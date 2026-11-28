@@ -189,3 +189,37 @@ def test_unsupported_primitive_raises_honest_error():
     except NotImplementedError:
         raised = True
     assert raised
+
+
+def test_model_points_and_edges_pose_shapes():
+    spec = model.load_model_spec(
+        {
+            "name": "box",
+            "dims": {"w": 100.0, "d": 80.0, "h": 60.0},
+            "primitives": {"b": {"type": "box", "size": ["w", "d", "h"]}},
+            "instances": ["A"],
+            "features": [["b", "c---"], ["b", "c+++"]],
+        }
+    )
+    dims = spec.initial_dims()
+    rvec = np.array([0.2, -0.35, 0.5], dtype=float)
+    R = cv2.Rodrigues(rvec)[0]
+    t = np.array([10.0, -25.0, 300.0], dtype=float)
+
+    pts_mat = model.model_points(spec, dims, pose=(R, t))
+    pts_rvec = model.model_points(spec, dims, pose=(rvec, t))
+    for k in pts_mat:
+        assert np.allclose(pts_mat[k], pts_rvec[k], atol=1e-9)
+
+    ed_mat = model.model_edges(spec, dims, pose=(R, t))
+    ed_rvec = model.model_edges(spec, dims, pose=(rvec, t))
+    for k in ed_mat:
+        assert np.allclose(ed_mat[k][0], ed_rvec[k][0], atol=1e-9)
+        assert np.allclose(ed_mat[k][1], ed_rvec[k][1], atol=1e-9)
+
+    bad_raised = False
+    try:
+        model.model_points(spec, dims, pose=(np.eye(2), t))
+    except model.ModelError:
+        bad_raised = True
+    assert bad_raised

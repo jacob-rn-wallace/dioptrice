@@ -137,3 +137,41 @@ def test_load_mark_directory():
         loaded = marks.load_mark_directory(d, feature_set="cam")
         assert sorted(loaded) == ["photo_0", "photo_1", "photo_2"]
         assert loaded["photo_2"].points["A"].x == 12.0
+
+
+def test_id_prefix_point_edge_states_and_feature_filter():
+    assert marks.scoped_feature_id("s1", "A") == "s1:A"
+    assert marks.scoped_feature_id("s1", "s1:A") == "s1:A"
+    assert marks.scoped_feature_id("s1", "other:A") == "other:A"
+
+    raw = {
+        "photo": "p1.jpg",
+        "set": "s1",
+        "width": 1000,
+        "height": 800,
+        "points": {
+            "UP_1": {"x": 10.0, "y": 20.0, "visible": True},
+            "LOW_1": {"x": 30.0, "y": 40.0, "visible": True},
+            "UP_2": {"visible": None},
+        },
+        "edges": {
+            "EDGE_1": {"points": [{"x": 1.0, "y": 2.0}, {"x": 5.0, "y": 6.0}], "visible": True},
+            "EDGE_2": {"points": [], "visible": False},
+        },
+    }
+    mf = marks.load_mark_file(raw, id_prefix="s1")
+    assert set(mf.points) == {"s1:UP_1", "s1:LOW_1"}
+    assert set(mf.edges) == {"s1:EDGE_1"}
+    assert mf.point_states["s1:UP_2"] is marks.FeatureState.UNDECIDED
+    assert mf.edge_states["s1:EDGE_2"] is marks.FeatureState.NOT_VISIBLE
+
+    pts_only = mf.tally(include_points=True, include_edges=False)
+    assert pts_only["placed"] == 2
+    assert pts_only["undecided"] == 1
+    edges_only = mf.tally(include_points=False, include_edges=True)
+    assert edges_only["placed"] == 1
+    assert edges_only["not_visible"] == 1
+
+    filtered = marks.filter_mark_features(mf, keep_prefixes=("UP_",), exclude_prefixes=("LOW_",))
+    assert list(filtered.points) == ["s1:UP_1"]
+    assert filtered.edges == {}

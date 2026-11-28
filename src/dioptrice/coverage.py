@@ -44,6 +44,10 @@ class FeatureGroupSpec:
     feature_set: str
     max_count: int
     prefix: str = ""
+    prefixes: tuple[str, ...] = ()
+    exact_ids: frozenset[str] = frozenset()
+    include_points: bool = True
+    include_edges: bool = True
 
 
 @dataclass(frozen=True)
@@ -91,7 +95,13 @@ def summarize_cell(mark_file: MarkFile | None, group: FeatureGroupSpec) -> Cover
             text=".",
         )
 
-    counts = mark_file.tally(prefix=group.prefix)
+    counts = mark_file.tally(
+        prefix=group.prefix,
+        prefixes=group.prefixes,
+        exact_ids=group.exact_ids or None,
+        include_points=group.include_points,
+        include_edges=group.include_edges,
+    )
     present = counts["present"]
     placed = counts[FeatureState.PLACED.value]
     not_vis = counts[FeatureState.NOT_VISIBLE.value]
@@ -158,21 +168,16 @@ def _has_usable_pose(
 ) -> bool:
     if reference is None:
         return False
-    active = reference.active_features()
     placed_ids = [
         fid
         for mf in files_for_photo.values()
         for fid in mf.points
-        if fid in active
     ]
-    if len(placed_ids) < min_ref_points:
-        return False
-    planes = {active[fid].plane_id for fid in active if active[fid].plane_id is not None}
-    if len(planes) > 1:
-        for pid in planes:
-            if sum(1 for fid in placed_ids if active[fid].plane_id == pid) < min_per_plane:
-                return False
-    return True
+    return reference.has_usable_coverage(
+        placed_ids,
+        min_points=min_ref_points,
+        min_per_plane=min_per_plane,
+    )
 
 
 def summarize_coverage(

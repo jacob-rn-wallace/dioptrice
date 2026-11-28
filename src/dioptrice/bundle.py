@@ -50,6 +50,9 @@ class BundleOptions:
     """Configuration for staged point and model bundle adjustments."""
 
     min_views: int = 2
+    min_ref_points: int | None = None
+    min_ref_per_plane: int = 3
+    qualify_ids: bool = False
     prior_f: float = 0.30
     prior_pp: float = 0.10
     prior_ref_pose_rot: float = 0.01
@@ -70,7 +73,11 @@ class BundleOptions:
 
 @dataclass
 class CameraResult:
-    """Solved camera state and per-photograph diagnostics."""
+    """Solved camera state and per-photograph diagnostics.
+
+    ``rms_px2000`` reports the 2D radial Euclidean RMS reprojection error scaled
+    to a 2000 px long image edge.
+    """
 
     photo_id: str
     width: int
@@ -120,7 +127,15 @@ class PointEstimate:
 
 @dataclass
 class PointBundleResult:
-    """Output of ``solve_point_bundle``."""
+    """Output of ``solve_point_bundle``.
+
+    Notes
+    -----
+    ``stage_rms_px2000`` and ``overall_component_rms_px2000`` report the RMS of
+    individual `(x, y)` residual components, whereas ``overall_rms_px2000`` and
+    ``CameraResult.rms_px2000`` report the 2D radial Euclidean RMS
+    (larger by a factor of ``sqrt(2)``).
+    """
 
     cameras: dict[str, CameraResult]
     points: dict[str, PointEstimate]
@@ -128,6 +143,7 @@ class PointBundleResult:
     overall_rms_px2000: float
     covariance: np.ndarray | None
     point_cov_offset: dict[str, int]
+    overall_component_rms_px2000: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
     def distance(self, a: str, b: str) -> tuple[float, float | None] | None:
@@ -154,7 +170,12 @@ class PointBundleResult:
 
 @dataclass
 class ModelBundleResult:
-    """Output of ``solve_model_bundle``."""
+    """Output of ``solve_model_bundle``.
+
+    ``stage_rms_px2000`` reports per-component RMS over the residual vector,
+    whereas ``CameraResult.rms_px2000``, ``point_rms_px2000``, and
+    ``edge_rms_px2000`` report 2D radial RMS scaled to a 2000 px long edge.
+    """
 
     dims: dict[str, float]
     sd: dict[str, float]
@@ -237,7 +258,10 @@ def triangulate_point(
 
 
 def _group_mark_files(
-    mark_files: Sequence[MarkFile], skip_photos: set[str]
+    mark_files: Sequence[MarkFile],
+    skip_photos: set[str],
+    *,
+    qualify_ids: bool = False,
 ) -> tuple[
     dict[str, tuple[int, int]],
     dict[str, dict[str, tuple[float, float]]],
@@ -253,10 +277,12 @@ def _group_mark_files(
         by_photo.setdefault(mf.photo_id, []).append(mf)
         p_map = pts_obs.setdefault(mf.photo_id, {})
         for fid, pm in mf.points.items():
-            p_map[fid] = (float(pm.x), float(pm.y))
+            key = marks.scoped_feature_id(mf.feature_set, fid) if qualify_ids else fid
+            p_map[key] = (float(pm.x), float(pm.y))
         e_map = edge_obs.setdefault(mf.photo_id, {})
         for eid, em in mf.edges.items():
-            e_map[eid] = em.endpoints()
+            key = marks.scoped_feature_id(mf.feature_set, eid) if qualify_ids else eid
+            e_map[key] = em.endpoints()
     return sizes, pts_obs, edge_obs, by_photo
 
 
@@ -266,6 +292,7 @@ def _seed_reference_cameras(
     pts_obs: Mapping[str, Mapping[str, tuple[float, float]]],
     sizes: Mapping[str, tuple[int, int]],
     initial_poses: Mapping[str, CameraPoseEstimate | CameraResult] | None,
+    options: BundleOptions,
 ) -> tuple[dict[str, np.ndarray], dict[str, float], set[str]]:
     cam_vecs: dict[str, np.ndarray] = {}
     f_starts: dict[str, float] = {}
@@ -287,10 +314,11 @@ def _seed_reference_cameras(
     for pid, mfs in sorted(by_photo.items()):
         obs = pts_obs.get(pid, {})
         matched_ids = [fid for fid in sorted(active) if fid in obs]
-        if len(matched_ids) < 4:
-            continue
-        is_planar = reference.is_planar(matched_ids)
-        if not is_planar and len(matched_ids) < 6:
+        if not reference.has_usable_coverage(
+            matched_ids,
+            min_points=options.min_ref_points,
+            min_per_plane=options.min_ref_per_plane,
+        ):
             continue
         w, h = sizes[pid]
         synth_mf = MarkFile(
@@ -305,6 +333,8 @@ def _seed_reference_cameras(
         except refobj.ReferenceError:
             continue
         if est.rms_px >= 0.02 * max(w, h):
+            continue
+        if est.f_px >= options.max_start_f_factor * max(w, h):
             continue
         cam_vecs[pid] = _cam_vec_from_estimate(est)
         f_starts[pid] = float(est.f_px)
@@ -439,13 +469,15 @@ def solve_point_bundle(
     """Solve staged point-based bundle adjustment over cameras and unknown 3D points."""
     opts = options or BundleOptions()
     skip = set(skip_photos)
-    sizes, pts_obs, _, by_photo = _group_mark_files(mark_files, skip)
+    sizes, pts_obs, _, by_photo = _group_mark_files(
+        mark_files, skip, qualify_ids=opts.qualify_ids
+    )
     if not pts_obs:
         raise BundleError("No point mark observations supplied")
 
     active_ref = reference.active_features() if reference is not None else {}
     cam_vecs, f_starts, ref_posed = _seed_reference_cameras(
-        reference, by_photo, pts_obs, sizes, initial_poses
+        reference, by_photo, pts_obs, sizes, initial_poses, opts
     )
     if not cam_vecs:
         raise BundleError("No cameras could be initialized from reference features or initial_poses")
@@ -685,11 +717,15 @@ def solve_point_bundle(
         )
 
     overall_rms = float(math.sqrt(float(np.mean(all_obs_err2)))) if all_obs_err2 else 0.0
+    overall_comp_rms = (
+        float(math.sqrt(0.5 * float(np.mean(all_obs_err2)))) if all_obs_err2 else 0.0
+    )
     return PointBundleResult(
         cameras=cam_results,
         points=point_results,
         stage_rms_px2000=stage_rms,
         overall_rms_px2000=overall_rms,
+        overall_component_rms_px2000=overall_comp_rms,
         covariance=cov,
         point_cov_offset=cov_offsets,
         warnings=bundle_warnings,
@@ -1028,7 +1064,9 @@ def solve_model_bundle(
     """Jointly solve model dimensions, instance placements, and cameras over points and edges."""
     opts = options or BundleOptions()
     skip = set(skip_photos)
-    sizes, pts_obs, edge_obs, by_photo = _group_mark_files(mark_files, skip)
+    sizes, pts_obs, edge_obs, by_photo = _group_mark_files(
+        mark_files, skip, qualify_ids=opts.qualify_ids
+    )
     active_ref = reference.active_features() if reference is not None else {}
 
     point_map = _match_model_points(spec, pts_obs)
@@ -1050,7 +1088,7 @@ def solve_model_bundle(
 
     if initial_cameras is not None:
         cam_vecs, f_starts, ref_posed = _seed_reference_cameras(
-            None, by_photo, pts_obs, sizes, initial_cameras
+            None, by_photo, pts_obs, sizes, initial_cameras, opts
         )
     elif reference is not None and active_ref:
         # Use point bundle to initialize both reference and non-reference cameras + points
@@ -1072,7 +1110,7 @@ def solve_model_bundle(
                     poses_start = mf_init.poses
         except BundleError:
             cam_vecs, f_starts, ref_posed = _seed_reference_cameras(
-                reference, by_photo, pts_obs, sizes, None
+                reference, by_photo, pts_obs, sizes, None, opts
             )
 
     if not cam_vecs:

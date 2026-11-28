@@ -30,6 +30,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 import cv2
 import numpy as np
 
+from dioptrice import marks
 from dioptrice.marks import MarkFile
 
 
@@ -111,7 +112,7 @@ def detect_mark_duplicates(
             sizes[mf.photo_id] = mf.size
         pmap = pts_by_photo.setdefault(mf.photo_id, {})
         for fid, pm in mf.points.items():
-            pmap[f"{mf.feature_set}:{fid}"] = (float(pm.x), float(pm.y))
+            pmap[marks.scoped_feature_id(mf.feature_set, fid)] = (float(pm.x), float(pm.y))
 
     stems = sorted(pid for pid in pts_by_photo if pid in sizes)
     matches: dict[tuple[str, str], DuplicateMatch] = {}

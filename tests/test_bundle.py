@@ -229,3 +229,94 @@ def test_facade_two_step_initial_estimate_unanchored():
     for sym in ("d", "h"):
         cmp_res = synthetic.compare_scalar(res.dims[sym], truth_dims[sym], abs_tol=6.0)
         assert cmp_res["ok"], f"unanchored Facade fit failed on {sym}: {cmp_res}"
+
+
+def test_multipanel_overseeding_guard_and_qualify_ids():
+    # Two-plane reference (UP at z=0, LOW at z=140) + unknown object box
+    features: dict[str, refobj.ReferenceFeature] = {}
+    ref_xyz: dict[str, np.ndarray] = {}
+    for pid_plane, z in (("UP", 0.0), ("LOW", 140.0)):
+        for i in range(3):
+            for j in range(2):
+                fid = f"{pid_plane}_{i}_{j}"
+                xyz = np.array([-150.0 + 150.0 * i, -90.0 + 180.0 * j, z], dtype=float)
+                ref_xyz[fid] = xyz
+                features[fid] = refobj.ReferenceFeature(id=fid, xyz=xyz, plane_id=pid_plane)
+    ref = refobj.ReferenceObject(name="two_panel", features=features)
+
+    # Also build object points
+    obj_xyz = {
+        f"OBJ_{i}": np.array([-80.0 + 40.0 * i, 60.0 + 25.0 * (i % 3), 260.0 + 30.0 * (i % 2)], dtype=float)
+        for i in range(8)
+    }
+    all_pts = {**ref_xyz, **obj_xyz}
+    cloud = np.array(list(all_pts.values()))
+    cams = synthetic.make_random_cameras(
+        cloud, n_cameras=8, seed=94, focal_range=(1100.0, 2800.0), pp_frac=0.02
+    )
+    obs = synthetic.observe_scene(cams, all_pts, noise_px=0.5, seed=95)
+
+    mfs: list[marks.MarkFile] = []
+    # First 5 cameras see BOTH panels; cameras 5 & 6 see only 4 points on UP (+ obj pts);
+    # camera 7 sees 4 points on UP and NO obj pts (must be skipped cleanly, not reference-seeded).
+    for idx, c in enumerate(cams):
+        raw_pts = obs[c.name]["points"]
+        if idx < 5:
+            kept_ref = {k: v for k, v in raw_pts.items() if k in ref_xyz}
+            kept_obj = {k: v for k, v in raw_pts.items() if k in obj_xyz}
+        elif idx in (5, 6):
+            kept_ref = {k: v for k, v in raw_pts.items() if k.startswith("UP_") and k.endswith("_0")}
+            # Guarantee 4 single-plane points only
+            up_keys = sorted(k for k in raw_pts if k.startswith("UP_"))[:4]
+            kept_ref = {k: raw_pts[k] for k in up_keys}
+            kept_obj = {k: v for k, v in raw_pts.items() if k in obj_xyz}
+        else:
+            up_keys = sorted(k for k in raw_pts if k.startswith("UP_"))[:5]
+            kept_ref = {k: raw_pts[k] for k in up_keys}
+            kept_obj = {}
+
+        mfs.append(
+            marks.load_mark_file(
+                {"width": c.width, "height": c.height, "points": kept_ref},
+                photo_id=c.name,
+                feature_set="panel",
+            )
+        )
+        if kept_obj:
+            mfs.append(
+                marks.load_mark_file(
+                    {"width": c.width, "height": c.height, "points": kept_obj},
+                    photo_id=c.name,
+                    feature_set="obj",
+                )
+            )
+
+    res = bundle.solve_point_bundle(
+        mfs,
+        reference=ref,
+        options=bundle.BundleOptions(min_ref_points=7, min_ref_per_plane=3),
+    )
+    # Single-panel 4-5 pt views must NOT be reference-seeded
+    for idx in range(5):
+        assert res.cameras[cams[idx].name].from_reference is True
+    for idx in (5, 6):
+        if cams[idx].name in res.cameras:
+            assert res.cameras[cams[idx].name].from_reference is False
+    assert cams[7].name not in res.cameras
+    assert res.overall_rms_px2000 < 2.0
+    assert abs(res.overall_rms_px2000 - math.sqrt(2.0) * res.overall_component_rms_px2000) < 1e-9
+
+    # Test qualify_ids=True keeps distinct feature_sets with colliding point names separate
+    ref_scoped = refobj.ReferenceObject(
+        name="two_panel_scoped",
+        features={
+            f"panel:{k}": refobj.ReferenceFeature(id=f"panel:{k}", xyz=v.xyz, plane_id=v.plane_id)
+            for k, v in ref.features.items()
+        },
+    )
+    res_q = bundle.solve_point_bundle(
+        mfs,
+        reference=ref_scoped,
+        options=bundle.BundleOptions(min_ref_points=7, min_ref_per_plane=3, qualify_ids=True),
+    )
+    assert all(k.startswith("obj:") for k in res_q.points)

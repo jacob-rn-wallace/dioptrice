@@ -28,7 +28,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -92,6 +92,35 @@ class ReferenceObject:
         if sv[0] <= 1e-12:
             return True
         return bool(sv[2] <= tol_ratio * sv[0])
+
+    def has_usable_coverage(
+        self,
+        observed_ids: Iterable[str],
+        *,
+        min_points: int | None = None,
+        min_per_plane: int = 3,
+    ) -> bool:
+        """Return True when ``observed_ids`` adequately covers this reference object.
+
+        When the active reference defines multiple distinct ``plane_id`` groups,
+        requires at least ``min_per_plane`` observed features on every plane and
+        at least ``min_points`` total (default ``7`` for multi-panel, ``6`` for
+        3D non-planar, ``4`` for single-plane).
+        """
+        active = self.active_features()
+        matched = [fid for fid in observed_ids if fid in active]
+        planes = {f.plane_id for f in active.values() if f.plane_id is not None}
+        if len(planes) > 1:
+            req_total = 7 if min_points is None else min_points
+            if len(matched) < req_total:
+                return False
+            for pid in planes:
+                if sum(1 for fid in matched if active[fid].plane_id == pid) < min_per_plane:
+                    return False
+            return True
+        if min_points is not None:
+            return len(matched) >= min_points
+        return len(matched) >= (4 if self.is_planar() else 6)
 
 
 @dataclass
@@ -461,7 +490,12 @@ def fit_planar_pose(
     pp_prior_frac: float = 0.10,
     min_points: int = 4,
 ) -> CameraPoseEstimate:
-    """Estimate camera pose and focal length from a planar reference object."""
+    """Estimate camera pose and focal length from planar reference point marks.
+
+    Fits point correspondences only (homography + orthogonality focal length +
+    robust nonlinear refinement); does NOT incorporate edge-line constraints or
+    virtual edge-intersection corners.
+    """
     if mark_file.size is None:
         raise ReferenceError(f"MarkFile {mark_file.photo_id!r} is missing width/height")
     width, height = mark_file.size

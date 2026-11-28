@@ -151,3 +151,29 @@ def test_image_sift_duplicates_and_no_chaining():
     assert len(chained) == 1
     assert chained[0].canonical == "a_orig"
     assert [c.photo_id for c in chained[0].copies] == ["b_mid"]
+
+
+def test_dedupe_no_double_prefix():
+    rng = np.random.default_rng(21)
+    pts = rng.uniform(100.0, 900.0, size=(6, 2))
+    mf1 = marks.load_mark_file(
+        {
+            "photo": "orig",
+            "set": "s1",
+            "width": 1200,
+            "height": 900,
+            "points": {f"P{i}": {"x": float(p[0]), "y": float(p[1]), "visible": True} for i, p in enumerate(pts)},
+        },
+        id_prefix="s1",
+    )
+    mf2 = marks.load_mark_file(
+        {
+            "photo": "scaled",
+            "set": "s1",
+            "width": 800,
+            "height": 600,
+            "points": {f"P{i}": {"x": float(0.65 * p[0]), "y": float(0.65 * p[1]), "visible": True} for i, p in enumerate(pts)},
+        }
+    )
+    matches = dedupe.detect_mark_duplicates([mf1, mf2], min_common=5)
+    assert ("orig", "scaled") in matches
