@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "dioptrice"
+version = "0.0.1"
+description = "Measure objects you cannot touch: model-based photogrammetry from many uncalibrated photographs, with known-size reference features and human-marked points and edges"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "opencv-python"]
+license = {text = "Apache-2.0"}
+[tool.setuptools.packages.find]
+where = ["src"]

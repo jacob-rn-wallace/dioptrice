@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+*.egg-info/
+build/
+dist/
+
+# local scaffolding for the next working session (not part of the public repository)
+CLAUDE.md
+docs/HANDOFF.md
+docs/PORTING.md
+legacy/
+# reference papers stay out (see refs/README.md)
+refs/*.pdf
