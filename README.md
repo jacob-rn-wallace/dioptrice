@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/dioptrice_wordmark_construction_swing_dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/dioptrice_wordmark_construction_swing.svg">
-    <img alt="Dioptrice" src="assets/dioptrice_wordmark_construction_swing.svg" width="880">
-  </picture>
+  <a href="assets/dioptrice_wordmark_construction_swing.svg#gh-light-mode-only"><img alt="Dioptrice" src="assets/dioptrice_wordmark_construction_swing.svg" width="880"></a><a href="assets/dioptrice_wordmark_construction_swing_dark.svg#gh-dark-mode-only"><img alt="Dioptrice" src="assets/dioptrice_wordmark_construction_swing_dark.svg" width="880"></a>
 </p>
 
 Measure objects you cannot touch. Given many ordinary photographs of an object, a few features of known size, and a rough description of its shape as primitives (boxes, cylinders, ...) joined by relations, Dioptrice solves the cameras and the object's unknown dimensions together, and reports each size with an honest error bar and a set of independent checks.
