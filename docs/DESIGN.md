@@ -19,3 +19,8 @@ Per quantity: value, sd, tier (stated / derived / inferred / unknown as in the r
 ## Worked examples planned
 1. Synthetic box-and-cylinder object with a known-size reference plate (the test of record).
 2. HERO-1 pilot (Heathkit ET-18 robot): the body as one rigid group, 4 to 6 parts of documented size as reference features, about 15 photographs, one published overall dimension kept out of the fit as the independent check; the head and arm as separate groups later. Sizes come from the manual and datasheets (to be supplied by the project owner; do not guess them).
+
+## Prior-art and patent review
+Two US patents found during initial literature searches were reviewed before implementing `model.py` and `bundle.py`:
+- **US 7,193,633 B1** (filed 2000-04-27, granted 2007-03-20): expired for nonpayment of maintenance fees (and past its 20-year term). Its claims cover interactive direct-manipulation 3D primitive dragging superimposed on images with continuous virtual-camera updates and surface texture extraction, which Dioptrice does not perform.
+- **US 9,734,638 B2** (filed 2014-02-11, granted 2017-08-15): expired for nonpayment of maintenance fees. Its claims are directed to interactive cross-sectional profile sweeping and edge snapping from a single 2D photograph or drawing, whereas Dioptrice uses declarative primitive models, manual multi-view point/edge marks, and multi-photo metric bundle adjustment.
