@@ -8,6 +8,7 @@ dist/
 
 # local scaffolding for the next working session (not part of the public repository)
 CLAUDE.md
+GEMINI.md
 docs/HANDOFF.md
 docs/PORTING.md
 legacy/
