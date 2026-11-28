@@ -142,11 +142,46 @@ def test_underconstrained_dimension_reports_warning():
     assert abs(res.dims["sy"] - 90.0) < 0.5
 
 
+def test_cylinder_primitive_attach_and_edges():
+    spec = model.load_model_spec(
+        {
+            "name": "box_and_cyl",
+            "dims": {"w": None, "d": None, "h": None, "cyl_d": None, "cyl_h": None},
+            "guess": {"w": 180.0, "d": 120.0, "h": 90.0, "cyl_d": 60.0, "cyl_h": 110.0},
+            "primitives": {
+                "base": {"type": "box", "size": ["w", "d", "h"]},
+                "col": {
+                    "type": "cylinder",
+                    "size": ["cyl_d", "cyl_h"],
+                    "attach": {"to": "base", "parent_face": "f+z", "self_face": "f-z"},
+                },
+            },
+            "instances": ["A"],
+            "features": [
+                ["base", "c---"],
+                ["base", "c+++"],
+                ["col", "r+x+z"],
+                ["col", "r-x+z"],
+                ["col", "r+y-z"],
+                ["col", "f+z"],
+            ],
+        }
+    )
+    dims = {"w": 200.0, "d": 140.0, "h": 100.0, "cyl_d": 80.0, "cyl_h": 120.0}
+    pts = model.model_points(spec, dims)
+    # base top face is at z = +50; cylinder height 120 -> cylinder top f+z at z = 170
+    assert np.allclose(pts[("col", "f+z")], [0.0, 0.0, 170.0], atol=1e-9)
+    assert np.allclose(pts[("col", "r+x+z")], [40.0, 0.0, 170.0], atol=1e-9)
+    edges = model.model_edges(spec, dims)
+    assert len(edges) == 16  # 12 box edges + 4 cylinder meridians
+    assert "RIM point" in model.feature_label(spec, "A", "col", "r+x+z")
+
+
 def test_unsupported_primitive_raises_honest_error():
     bad = {
-        "name": "cyl",
+        "name": "cone_obj",
         "dims": {"d": 50.0, "h": 100.0},
-        "primitives": {"c": {"type": "cylinder", "size": ["d", "d", "h"]}},
+        "primitives": {"c": {"type": "cone", "size": ["d", "d", "h"]}},
     }
     raised = False
     try:

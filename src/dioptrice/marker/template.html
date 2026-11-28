@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>/*TITLE*/</title>
+<style>
+ html,body{margin:0;height:100%;font:13px system-ui,sans-serif;background:#1b1b1f;color:#ddd}
+ #bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;background:#26262c;border-bottom:1px solid #000}
+ button,select,label.btn{background:#3a3a44;color:#eee;border:1px solid #55555f;border-radius:4px;padding:4px 9px;cursor:pointer;font:inherit}
+ button.warn{background:#7a3b3b} #main{display:flex;height:calc(100% - 70px)} #cv{flex:1;min-width:0;display:block;background:#101014}
+ #side{width:240px;overflow:auto;background:#202026;border-left:2px solid #000} #side div{padding:3px 8px;cursor:pointer;border-bottom:1px solid #2c2c34;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ #side .cur{background:#2d6cdf} #side .done{color:#7d7} #side .nv{color:#999;text-decoration:line-through} #side h4{margin:6px 8px 2px;color:#9ab;font-weight:600}
+ #stat{padding:5px 10px;background:#26262c;border-top:1px solid #000;height:20px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+ #ref{position:absolute;right:250px;top:76px;background:#000a;border:1px solid #444;border-radius:4px}
+</style></head><body>
+<div id="bar">
+ <label class="btn">Photo…<input id="file" type="file" accept="image/*" hidden></label>
+ <button id="bBack">◀ Back</button><button id="bNot" class="warn">Not visible (N)</button><button id="bSkip">Skip (S)</button><button id="bUndo">Undo (⌫)</button>
+ <span style="color:#9ab">wheel = zoom, drag = pan, click = place point; edges: click 2+ points then Enter; N = not visible, S = skip, Backspace = undo.</span>
+</div>
+<div id="main"><canvas id="cv"></canvas><div id="side"></div></div><canvas id="ref" width="260" height="130"></canvas>
+<div id="stat">load a photo</div>
+<script>
+const F = /*FEATURES*/[];
+const $ = i => document.getElementById(i), cv = $('cv'), g = cv.getContext('2d'), rc = $('ref').getContext('2d');
+let photo = null, name = '', pts = {}, order = [], cur = 0, V = {s: 1, x: 0, y: 0, set: false}, drag = null, saveT = null;
+const isEdge = i => F[i] && (F[i][0].includes('_E') || F[i][0].includes('_e'));
+const ptsOf = id => { const p = pts[id]; return Array.isArray(p) ? p : p ? [p] : [] };
+const SERVER = location.protocol.startsWith('http');
+function size() { cv.width = cv.clientWidth; cv.height = cv.clientHeight; if (photo && !V.set) { V.s = Math.min(cv.width / photo.width, cv.height / photo.height); V.x = (cv.width - photo.width * V.s) / 2; V.y = (cv.height - photo.height * V.s) / 2; V.set = true } draw() }
+function side() {
+  let h = '', last = '';
+  F.forEach((f, i) => {
+    if (f[1] !== last) { h += '<h4>' + f[1] + '</h4>'; last = f[1] }
+    const p = pts[f[0]];
+    const dn = Array.isArray(p) ? p.length >= 2 : !!p;
+    h += '<div data-i="' + i + '" class="' + (i === cur ? 'cur ' : '') + (dn ? 'done' : p === null ? 'nv' : '') + '" title="' + f[2] + '">' + f[0] + (Array.isArray(p) ? ' (' + p.length + ' pts)' : '') + ' – ' + f[2] + '</div>';
+  });
+  $('side').innerHTML = h;
+  $('side').querySelectorAll('div').forEach(d => d.onclick = () => { cur = +d.dataset.i; side(); draw() });
+}
+function draw() {
+  g.fillStyle = '#101014'; g.fillRect(0, 0, cv.width, cv.height);
+  if (photo) { g.drawImage(photo, V.x, V.y, photo.width * V.s, photo.height * V.s) }
+  F.forEach((f, i) => {
+    ptsOf(f[0]).forEach(p => {
+      const x = V.x + p.x * V.s, y = V.y + p.y * V.s;
+      g.strokeStyle = i === cur ? '#fe0' : '#3f6'; g.lineWidth = 2;
+      g.beginPath(); g.moveTo(x - 9, y); g.lineTo(x + 9, y); g.moveTo(x, y - 9); g.lineTo(x, y + 9); g.stroke();
+      g.fillStyle = '#fff'; g.font = '12px sans-serif'; g.fillText(f[0], x + 8, y - 6);
+    });
+    const L = ptsOf(f[0]);
+    if (Array.isArray(pts[f[0]]) && L.length >= 2) {
+      g.strokeStyle = i === cur ? '#fe0' : '#3f6'; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(V.x + L[0].x * V.s, V.y + L[0].y * V.s);
+      L.slice(1).forEach(q => g.lineTo(V.x + q.x * V.s, V.y + q.y * V.s));
+      g.stroke();
+    }
+  });
+  rc.fillStyle = '#222'; rc.fillRect(0, 0, 260, 130);
+  F.forEach((f, i) => {
+    rc.fillStyle = ptsOf(f[0]).length ? '#3f6' : '#aaa';
+    if (i === cur) rc.fillStyle = '#fe0';
+    rc.beginPath(); rc.arc(f[3][0], f[3][1], i === cur ? 5 : 2.5, 0, 7); rc.fill();
+  });
+  rc.fillStyle = '#9ab'; rc.font = '10px sans-serif'; rc.fillText('schematic (not to scale)', 8, 122);
+  const n = F.filter(f => ptsOf(f[0]).length).length, v = F.filter(f => pts[f[0]] === null).length;
+  $('stat').textContent = photo && F.length ? name + ': ' + n + ' placed, ' + v + ' not visible, next: ' + F[cur][0] + ' – ' + F[cur][2] : 'load a photo';
+}
+function nextPending() { for (let k = 1; k <= F.length; k++) { const j = (cur + k) % F.length; if (pts[F[j][0]] === undefined) { cur = j; return } } }
+function state() {
+  const o = {tool: 'dioptrice_marker v1', set: /*SETNAME*/'', photo: name, width: photo ? photo.width : null, height: photo ? photo.height : null, saved: new Date().toISOString(), frame: 'x, y in photo pixels (origin top-left)', points: {}, edges: {}};
+  F.forEach((f, i) => {
+    const p = pts[f[0]];
+    if (isEdge(i)) {
+      o.edges[f[0]] = Array.isArray(p) ? {group: f[1], visible: p.length >= 2, points: p} : {group: f[1], visible: false};
+      if (p === undefined) o.edges[f[0]].pending = true;
+    } else {
+      o.points[f[0]] = p ? {group: f[1], x: p.x, y: p.y, visible: true} : {group: f[1], visible: false};
+      if (p === undefined) o.points[f[0]].pending = true;
+    }
+  });
+  return o;
+}
+function save() { if (!SERVER || !name || !photo) return; clearTimeout(saveT); saveT = setTimeout(() => fetch('/save', {method: 'POST', body: JSON.stringify({file: name, data: state()})}).catch(() => {}), 200) }
+function place(x, y) { if (!photo || !F.length) return; const id = F[cur][0], q = {x: +x.toFixed(1), y: +y.toFixed(1)}; if (isEdge(cur)) { if (!Array.isArray(pts[id])) pts[id] = []; pts[id].push(q); order.push(id); side(); draw(); save(); return } pts[id] = q; order.push(id); nextPending(); side(); draw(); save() }
+function notVis() { if (!photo || !F.length) return; pts[F[cur][0]] = null; order.push(F[cur][0]); nextPending(); side(); draw(); save() }
+function undo() { const id = order.pop(); if (!id) return; if (Array.isArray(pts[id]) && pts[id].length > 1) pts[id].pop(); else delete pts[id]; cur = Math.max(0, F.findIndex(f => f[0] === id)); side(); draw(); save() }
+function finishEdge() { if (isEdge(cur)) { nextPending(); side(); draw(); save() } else skip() }
+function skip() { if (!F.length) return; cur = (cur + 1) % F.length; side(); draw() }
+cv.addEventListener('wheel', e => { e.preventDefault(); const r = cv.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top, k = e.deltaY < 0 ? 1.25 : 0.8; V.x = mx - (mx - V.x) * k; V.y = my - (my - V.y) * k; V.s *= k; draw() }, {passive: false});
+cv.addEventListener('mousedown', e => { drag = {x: e.clientX, y: e.clientY, vx: V.x, vy: V.y, moved: false} });
+addEventListener('mousemove', e => { if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true; if (drag.moved) { V.x = drag.vx + dx; V.y = drag.vy + dy; draw() } });
+addEventListener('mouseup', e => { if (!drag) return; const d = drag; drag = null; if (d.moved) return; const r = cv.getBoundingClientRect(); place((e.clientX - r.left - V.x) / V.s, (e.clientY - r.top - V.y) / V.s) });
+addEventListener('keydown', e => { if (e.target.tagName === 'SELECT') return; const k = e.key.toLowerCase(); if (k === 'n') notVis(); else if (k === 's') skip(); else if (e.key === 'Enter') finishEdge(); else if (e.key === 'Backspace') { e.preventDefault(); undo() } else if (k === 'b' && F.length) { cur = (cur + F.length - 1) % F.length; side(); draw() } });
+$('bNot').onclick = notVis; $('bSkip').onclick = skip; $('bUndo').onclick = undo; $('bBack').onclick = () => { if (!F.length) return; cur = (cur + F.length - 1) % F.length; side(); draw() };
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return; name = f.name; const im = new Image();
+  im.onload = async () => {
+    photo = im; pts = {}; order = []; cur = 0; V.set = false;
+    if (SERVER) {
+      try {
+        const r = await fetch('/marks?photo=' + encodeURIComponent(name));
+        if (r.ok) {
+          const o = await r.json();
+          for (const sec of [o.points || {}, o.edges || {}]) {
+            for (const [id, p] of Object.entries(sec)) {
+              if (p.visible === true && p.points) pts[id] = p.points.map(q => ({x: q.x, y: q.y}));
+              else if (p.visible === true) pts[id] = {x: p.x, y: p.y};
+              else if (!p.pending) pts[id] = null;
+            }
+          }
+          nextPending();
+        }
+      } catch (_) {}
+    }
+    size(); side();
+  };
+  im.src = URL.createObjectURL(f);
+};
+addEventListener('resize', size); side(); size();
+</script></body></html>

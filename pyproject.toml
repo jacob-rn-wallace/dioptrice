@@ -8,5 +8,9 @@ description = "Measure objects you cannot touch: model-based photogrammetry from
 requires-python = ">=3.10"
 dependencies = ["numpy", "scipy", "opencv-python"]
 license = {text = "Apache-2.0"}
+[project.scripts]
+dioptrice = "dioptrice.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
+[tool.setuptools.package-data]
+"dioptrice.marker" = ["template.html"]

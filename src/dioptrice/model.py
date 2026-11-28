@@ -15,8 +15,8 @@ Coordinate frames:
   frame via ``X_world = R @ X_model + t`` (millimetres).
 
 Honest limits:
-- Box primitives and face-to-face ``attach`` + shared-symbol equality relations
-  only so far; cylinders, cones, spheres, and ``coaxial`` / ``point_on``
+- Box and cylinder primitives with face-to-face ``attach`` and shared-symbol
+  equality relations only so far; cones, spheres, and ``coaxial`` / ``point_on``
   relations are not implemented yet.
 - Symmetric boxes leave point labels as the only way to tell opposite corners
   apart; label wording in the spec must be unambiguous.
@@ -125,14 +125,27 @@ def _validate_face_name(face: str) -> None:
 
 
 def _validate_feature_name(kind: str, feat: str) -> None:
-    if kind != "box":
-        raise NotImplementedError(f"Primitive type {kind!r} is not implemented yet (boxes only)")
+    if kind not in ("box", "cylinder"):
+        raise NotImplementedError(
+            f"Primitive type {kind!r} is not implemented yet (boxes and cylinders only)"
+        )
     if feat.startswith("f"):
         _validate_face_name(feat)
         return
-    if len(feat) == 4 and feat[0] == "c" and all(c in "+-" for c in feat[1:]):
-        return
-    raise ModelError(f"Invalid box feature {feat!r}")
+    if kind == "box":
+        if len(feat) == 4 and feat[0] == "c" and all(c in "+-" for c in feat[1:]):
+            return
+    elif kind == "cylinder":
+        if (
+            len(feat) == 5
+            and feat[0] == "r"
+            and feat[1] in "+-"
+            and feat[2] in ("x", "y")
+            and feat[3] in "+-"
+            and feat[4] == "z"
+        ):
+            return
+    raise ModelError(f"Invalid {kind} feature {feat!r}")
 
 
 def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
@@ -158,13 +171,16 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
         if not isinstance(pdata, Mapping):
             raise ModelError(f"Primitive {pname!r} must be an object")
         kind = str(pdata.get("type", "box"))
-        if kind != "box":
+        if kind not in ("box", "cylinder"):
             raise NotImplementedError(
-                f"Primitive type {kind!r} on {pname!r} is not implemented yet (boxes only)"
+                f"Primitive type {kind!r} on {pname!r} is not implemented yet (boxes and cylinders only)"
             )
         size_raw = pdata.get("size")
+        if kind == "cylinder" and isinstance(size_raw, (list, tuple)) and len(size_raw) == 2:
+            # [diameter, height] -> (diameter, diameter, height) along local (x, y, z)
+            size_raw = [size_raw[0], size_raw[0], size_raw[1]]
         if not isinstance(size_raw, (list, tuple)) or len(size_raw) != 3:
-            raise ModelError(f"Box {pname!r} must define 3-element 'size'")
+            raise ModelError(f"Primitive {pname!r} ({kind}) must define 3-element 'size'")
         size: tuple[str | float, str | float, str | float] = tuple(
             s if isinstance(s, str) else float(s) for s in size_raw  # type: ignore[assignment]
         )
@@ -324,6 +340,15 @@ def feature_local(
             [(1.0 if feat[1 + i] == "+" else -1.0) * s[i] / 2.0 for i in range(3)],
             dtype=float,
         )
+    if feat.startswith("r"):
+        # Cylinder rim cardinal point r[+-][xy][+-]z
+        r_sign = 1.0 if feat[1] == "+" else -1.0
+        ax = _AXIS_INDEX[feat[2]]
+        z_sign = 1.0 if feat[3] == "+" else -1.0
+        out = np.zeros(3, dtype=float)
+        out[ax] = r_sign * s[ax] / 2.0
+        out[2] = z_sign * s[2] / 2.0
+        return out
     return face_vector(feat) * s / 2.0
 
 
@@ -347,7 +372,7 @@ def model_edges(
     dims: Mapping[str, float],
     pose: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> dict[tuple[str, str], tuple[np.ndarray, np.ndarray]]:
-    """Evaluate 3D segment endpoints (mm) for all 12 edges of every box primitive."""
+    """Evaluate 3D segment endpoints (mm) for box edges and cylinder meridian lines."""
     frames = primitive_frames(spec, dims)
     out: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
 
@@ -357,16 +382,23 @@ def model_edges(
 
     for pn, prim in spec.primitives.items():
         R, t = frames[pn]
-        corners = {c: xform(R, t, feature_local(spec, dims, pn, c)) for c in _BOX_CORNERS}
-        for sy in ("-", "+"):
-            for sz in ("-", "+"):
-                out[(pn, f"ex_{sy}{sz}")] = (corners[f"c-{sy}{sz}"], corners[f"c+{sy}{sz}"])
-        for sx in ("-", "+"):
-            for sz in ("-", "+"):
-                out[(pn, f"ey_{sx}{sz}")] = (corners[f"c{sx}-{sz}"], corners[f"c{sx}+{sz}"])
-        for sx in ("-", "+"):
+        if prim.kind == "box":
+            corners = {c: xform(R, t, feature_local(spec, dims, pn, c)) for c in _BOX_CORNERS}
             for sy in ("-", "+"):
-                out[(pn, f"ez_{sx}{sy}")] = (corners[f"c{sx}{sy}-"], corners[f"c{sx}{sy}+"])
+                for sz in ("-", "+"):
+                    out[(pn, f"ex_{sy}{sz}")] = (corners[f"c-{sy}{sz}"], corners[f"c+{sy}{sz}"])
+            for sx in ("-", "+"):
+                for sz in ("-", "+"):
+                    out[(pn, f"ey_{sx}{sz}")] = (corners[f"c{sx}-{sz}"], corners[f"c{sx}+{sz}"])
+            for sx in ("-", "+"):
+                for sy in ("-", "+"):
+                    out[(pn, f"ez_{sx}{sy}")] = (corners[f"c{sx}{sy}-"], corners[f"c{sx}{sy}+"])
+        elif prim.kind == "cylinder":
+            for ax in ("x", "y"):
+                for sg in ("-", "+"):
+                    p0 = xform(R, t, feature_local(spec, dims, pn, f"r{sg}{ax}-z"))
+                    p1 = xform(R, t, feature_local(spec, dims, pn, f"r{sg}{ax}+z"))
+                    out[(pn, f"ez_{sg}{ax}")] = (p0, p1)
     return out
 
 
@@ -395,6 +427,11 @@ def feature_label(spec: ModelSpec, instance: str, prim_name: str, feat: str) -> 
         return (
             f"{instance} {prim_name}: the CORNER at ({parts}): "
             "click the very corner of the block"
+        )
+    if feat.startswith("r"):
+        return (
+            f"{instance} {prim_name}: the RIM point on the {word(feat[2], feat[1])} side "
+            f"at the {word('z', feat[3])} end"
         )
     return (
         f"{instance} {prim_name}: the CENTRE of the face on the "
