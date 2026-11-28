@@ -13,3 +13,4 @@ docs/PORTING.md
 legacy/
 # reference papers stay out (see refs/README.md)
 refs/*.pdf
+.gemini/
