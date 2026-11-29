@@ -1,0 +1,214 @@
+"""End-to-end tests for the Facade-inspired Dioptrice Workbench HTTP server."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+
+import synthetic
+from dioptrice import cli, marks, model, refobj
+from dioptrice.ui import create_workbench_server
+
+
+def _get_json(url: str) -> dict:
+    return json.loads(urlopen(url).read().decode("utf-8"))
+
+
+def _post_json(url: str, payload: dict) -> dict:
+    req = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    return json.loads(urlopen(req).read().decode("utf-8"))
+
+
+def test_workbench_project_marks_solve_and_reproject():
+    spec_dict = {
+        "name": "benchbox",
+        "dims": {"w": None, "d": None, "h": None, "cw": None, "ch": None},
+        "guess": {"w": 180.0, "d": 130.0, "h": 95.0, "cw": 60.0, "ch": 80.0},
+        "primitives": {
+            "base": {"type": "box", "size": ["w", "d", "h"]},
+            "col": {
+                "type": "cylinder",
+                "size": ["cw", "ch"],
+                "attach": {"to": "base", "parent_face": "f+z", "self_face": "f-z"},
+            },
+        },
+        "instances": ["OBJ"],
+        "features": [
+            ["base", "c---"],
+            ["base", "c+--"],
+            ["base", "c-+-"],
+            ["base", "c++-"],
+            ["base", "c--+"],
+            ["base", "c+-+"],
+            ["base", "c-++"],
+            ["base", "c+++"],
+            ["col", "r+x+z"],
+            ["col", "r-x+z"],
+            ["col", "r+y+z"],
+            ["col", "f+z"],
+        ],
+    }
+    spec = model.load_model_spec(spec_dict)
+    truth_dims = {"w": 210.0, "d": 150.0, "h": 110.0, "cw": 72.0, "ch": 90.0}
+    pose_true = (cv2.Rodrigues(np.array([0.08, -0.1, 0.15]))[0], np.array([10.0, -15.0, 220.0]))
+
+    plate = synthetic.make_planar_reference_plate(nx=4, ny=3, pitch_x=140.0, pitch_y=120.0)
+    ref = refobj.ReferenceObject(
+        name="plate",
+        features={
+            k: refobj.ReferenceFeature(id=k, xyz=np.asarray(v, dtype=float))
+            for k, v in plate.items()
+        },
+    )
+    pt_3d = {
+        model.feature_id("OBJ", pn, ft): xyz
+        for (pn, ft), xyz in model.model_points(spec, truth_dims, pose=pose_true).items()
+    }
+    ed_3d = {
+        model.feature_id("OBJ", pn, ek): seg
+        for (pn, ek), seg in model.model_edges(spec, truth_dims, pose=pose_true).items()
+    }
+    all_pts = {**plate, **pt_3d}
+    target_cloud = np.vstack(
+        [np.array(list(all_pts.values())), np.array([seg[0] for seg in ed_3d.values()])]
+    )
+    cams = synthetic.make_random_cameras(
+        target_cloud, n_cameras=7, seed=105, focal_range=(1100.0, 3200.0), pp_frac=0.02
+    )
+    obs = synthetic.observe_scene(cams, all_pts, ed_3d, noise_px=0.6, seed=106)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        d = Path(tmpdir)
+        proj = d / "proj"
+        other_cwd = d / "elsewhere"
+        proj.mkdir()
+        other_cwd.mkdir()
+
+        model_path = proj / "model.json"
+        ref_path = proj / "ref.json"
+        solve_out = proj / "solve.json"
+        photos_dir = proj / "photos"
+        thumbs_dir = photos_dir / "thumbs"
+        photos_dir.mkdir()
+        thumbs_dir.mkdir()
+
+        model_path.write_text(json.dumps(spec_dict, indent=1), encoding="utf-8")
+        refobj.save_reference_object(ref, ref_path)
+
+        marks_dir = proj / "benchbox-marks"
+        dummy_img = np.full((60, 80, 3), 90, dtype=np.uint8)
+        for idx, c in enumerate(cams):
+            mf = marks.load_mark_file(obs[c.name], photo_id=c.name, feature_set="benchbox")
+            marks.save_mark_file(mf, marks_dir / f"benchbox-marks-{c.name}.json")
+            cv2.imwrite(str(photos_dir / f"{c.name}.png"), dummy_img)
+            if idx == 0:
+                cv2.imwrite(str(thumbs_dir / f"{c.name}.png"), dummy_img)
+
+        old_cwd = os.getcwd()
+        os.chdir(other_cwd)
+        try:
+            srv, cfg = create_workbench_server(
+                project_root=proj,
+                image_dir=photos_dir,
+                model_path=model_path,
+                ref_path=ref_path,
+                solve_out=solve_out,
+                port=0,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                html_doc = urlopen(base + "/").read().decode("utf-8")
+                assert "World Viewer" in html_doc
+                assert "Camera Parameters" in html_doc
+
+                project = _get_json(base + "/api/project")
+                assert len(project["photos"]) == len(cams)
+                assert all(p["has_image"] for p in project["photos"])
+                assert project["model"]["edges"]
+                assert project["model"]["faces"]
+                assert cfg.image_paths["cam_000"].parent.name == "photos"
+
+                img_bytes = urlopen(base + "/api/image?photo=cam_000").read()
+                assert img_bytes.startswith(b"\x89PNG")
+
+                missing_code = None
+                try:
+                    urlopen(base + "/api/image?photo=does_not_exist")
+                except HTTPError as err:
+                    missing_code = err.code
+                assert missing_code == 404
+
+                # Verify marks GET and POST write inside project_root even from another CWD
+                orig_m = _get_json(base + "/api/marks?photo=cam_000&set=benchbox")
+                orig_m.setdefault("tool", "dioptrice_marker v1")
+                save_resp = _post_json(
+                    base + "/api/marks",
+                    {"photo": "cam_000", "set": "benchbox", "data": orig_m},
+                )
+                assert save_resp["saved"] == os.path.join(
+                    "benchbox-marks", "benchbox-marks-cam_000.json"
+                )
+                assert not (other_cwd / "benchbox-marks").exists()
+
+                # Run Facade two-step initial estimate mode
+                init_proj = _post_json(base + "/api/solve", {"mode": "facade_init"})
+                assert init_proj["solve"]["mode"] == "facade_init"
+                assert len(init_proj["solve"]["cameras"]) >= 5
+
+                # Run full model bundle solve
+                solved_proj = _post_json(base + "/api/solve", {"mode": "model"})
+                solve_data = solved_proj["solve"]
+                assert solve_data["mode"] == "model"
+                assert solve_data["edge_rms_px2000"] < 2.0
+                for sym, tv in truth_dims.items():
+                    cmp_res = synthetic.compare_scalar(
+                        solve_data["dims"][sym],
+                        tv,
+                        abs_tol=3.0,
+                        sd=solve_data["sd"].get(sym),
+                        max_sigmas=4.0,
+                    )
+                    assert cmp_res["ok"], f"{sym} mismatch: {cmp_res}"
+                assert solve_out.is_file()
+
+                # Verify 2D wireframe reprojection for cam_000
+                reproj = _get_json(base + "/api/reproject?photo=cam_000")
+                assert reproj["posed"] is True
+                assert len(reproj["edges"]) == len(ed_3d)
+                assert any(p["kind"] == "ref" for p in reproj["points"])
+                assert any(p["kind"] == "model" for p in reproj["points"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+        finally:
+            os.chdir(old_cwd)
+
+
+def test_cli_ui_subcommand_parses():
+    args = cli.build_parser().parse_args(
+        ["ui", "--project-root", ".", "--port", "8779", "--no-browser"]
+    )
+    assert args.command == "ui"
+    assert args.port == 8779
+    assert args.no_browser is True

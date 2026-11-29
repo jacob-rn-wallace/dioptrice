@@ -1,0 +1,1361 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>/*TITLE*/</title>
+<style>
+  :root {
+    --bg: #1e2024;
+    --panel: #2b2e35;
+    --panel-dark: #22252b;
+    --border: #434854;
+    --hi: #4d88ff;
+    --accent: #52c471;
+    --warn: #c45252;
+    --text: #e6e9ef;
+    --muted: #9aa3b2;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    font: 12px/1.35 system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  #app {
+    display: grid;
+    grid-template-columns: 52px 1fr 1.05fr;
+    grid-template-rows: 1fr 220px 24px;
+    height: 100vh;
+    gap: 4px;
+    padding: 4px;
+  }
+  .win {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .win-title {
+    background: #343944;
+    border-bottom: 1px solid var(--border);
+    padding: 3px 8px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    user-select: none;
+  }
+  .win-title small { color: var(--muted); font-weight: 400; }
+  button, select {
+    background: #3b404c;
+    color: var(--text);
+    border: 1px solid #555c6d;
+    border-radius: 3px;
+    padding: 2px 7px;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #484f5e; }
+  button.active { background: var(--hi); border-color: #82adff; color: #fff; }
+  button.solve { background: #2c6e44; border-color: #429e63; }
+  button.solve:hover { background: #368553; }
+  button.warn { background: #6e3131; border-color: #9e4848; }
+
+  /* Toolbar (far left, spanning top + bottom rows) */
+  #toolbar {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    padding: 4px;
+    gap: 4px;
+    align-items: stretch;
+  }
+  #toolbar button {
+    padding: 6px 2px;
+    font-size: 11px;
+    text-align: center;
+    line-height: 1.15;
+  }
+  #toolbar hr {
+    width: 100%;
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 2px 0;
+  }
+
+  /* Left workspace column (Viewers + Camera/Image info) */
+  #left-col {
+    grid-column: 2;
+    grid-row: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-height: 0;
+  }
+  .viewer-box {
+    flex: 1;
+    min-height: 0;
+  }
+  .viewer-box.hidden { display: none; }
+  .canvas-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    background: #101216;
+  }
+  .canvas-wrap canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #img-info {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 3px 8px;
+    background: var(--panel-dark);
+    border-top: 1px solid var(--border);
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    height: 28px;
+    flex-shrink: 0;
+  }
+  #rgb-swatch {
+    width: 16px;
+    height: 16px;
+    border: 1px solid #888;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  #loupe {
+    border: 1px solid #666;
+    background: #000;
+    width: 48px;
+    height: 22px;
+    image-rendering: pixelated;
+  }
+
+  /* Right top: 3D World Viewer */
+  #world-win {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  #world-bar {
+    background: var(--panel-dark);
+    border-top: 1px solid var(--border);
+    padding: 3px 8px;
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    color: #9ed9ff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Bottom Center: Block/Features/Camera Form */
+  #forms-col {
+    grid-column: 2;
+    grid-row: 2;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    min-height: 0;
+  }
+  .scroll {
+    flex: 1;
+    overflow: auto;
+    padding: 4px 6px;
+    min-height: 0;
+  }
+  .kv-grid {
+    display: grid;
+    grid-template-columns: auto 1fr auto 1fr;
+    gap: 3px 8px;
+    font-size: 11px;
+    align-items: center;
+  }
+  .kv-k { color: var(--muted); text-align: right; }
+  .kv-v {
+    background: var(--panel-dark);
+    border: 1px solid #393e4a;
+    padding: 1px 5px;
+    border-radius: 2px;
+    font-family: ui-monospace, monospace;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .feat-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 6px;
+    border-bottom: 1px solid #31353e;
+    cursor: pointer;
+    gap: 6px;
+  }
+  .feat-row:hover { background: #363b46; }
+  .feat-row.sel { background: #2d5aa8; }
+  .feat-row .tag { font-size: 10px; padding: 0 4px; border-radius: 2px; background: #3b404c; }
+  .feat-row.done .tag { background: #265934; color: #9cf5b0; }
+  .feat-row.nv .tag { background: #5a3434; color: #f0aaaa; }
+
+  /* Bottom Right: Main Facade Window */
+  #main-win {
+    grid-column: 3;
+    grid-row: 2;
+  }
+  .main-body {
+    display: grid;
+    grid-template-columns: 1fr 170px;
+    flex: 1;
+    min-height: 0;
+  }
+  .photo-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 3px 6px;
+    border-bottom: 1px solid #31353e;
+    cursor: pointer;
+    gap: 4px;
+  }
+  .photo-row:hover { background: #363b46; }
+  .photo-row.p1 { background: #294c8a; }
+  .photo-row.p2 { border-left: 3px solid #e5b842; }
+  .main-side {
+    border-left: 1px solid var(--border);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    background: var(--panel-dark);
+    overflow: auto;
+  }
+  #status-line {
+    grid-column: 1 / span 3;
+    grid-row: 3;
+    background: var(--panel-dark);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 3px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .tabs { display: flex; gap: 3px; }
+  .tab-pane { display: none; flex: 1; min-height: 0; flex-direction: column; }
+  .tab-pane.active { display: flex; }
+  table.mini { width: 100%; border-collapse: collapse; font-size: 11px; }
+  table.mini th, table.mini td { padding: 2px 4px; border-bottom: 1px solid #343944; text-align: left; }
+  .pass { color: #78e08f; }
+  .fail { color: #ff7675; }
+</style>
+</head>
+<body>
+<div id="app">
+  <!-- Left Vertical Toolbar -->
+  <div id="toolbar" class="win">
+    <button id="t-select" class="active" title="Select / Move vertex (V)">Move<br>(V)</button>
+    <button id="t-point" title="Mark point feature (P)">Point<br>(P)</button>
+    <button id="t-edge" title="Mark line segment edge (E)">Edge<br>(E)</button>
+    <button id="t-corr" title="Click model edge in World Viewer then click/place image feature (C)">Link<br>(C)</button>
+    <button id="t-del" class="warn" title="Delete placed mark (X)">Del<br>(X)</button>
+    <button id="t-nv" title="Mark active feature Not Visible (N)">N/Vis<br>(N)</button>
+    <hr>
+    <button id="t-reproj" class="active" title="Toggle solved wireframe reprojection overlay (R)">Reproj<br>(R)</button>
+    <button id="t-wire" title="Toggle 3D World wireframe vs solid (W)">Wire<br>(W)</button>
+    <button id="t-dual" title="Show/hide second image viewer (D)">2-Img<br>(D)</button>
+    <button id="t-camview" title="Snap 3D World Viewer to selected camera (L)">CamVw<br>(L)</button>
+  </div>
+
+  <!-- Image Viewers Column -->
+  <div id="left-col">
+    <div id="v1-win" class="win viewer-box">
+      <div class="win-title">
+        <span>Image Viewer 1 <small id="v1-meta"></small></span>
+        <span>
+          <select id="v1-photo"></select>
+          <button id="v1-fit" title="Fit photo">Fit</button>
+        </span>
+      </div>
+      <div class="canvas-wrap"><canvas id="cv1"></canvas></div>
+      <div id="img-info">
+        <span id="rgb-swatch"></span>
+        <canvas id="loupe" width="24" height="11"></canvas>
+        <span id="cursor-info">XY: — , RGB: —</span>
+      </div>
+    </div>
+
+    <div id="v2-win" class="win viewer-box hidden">
+      <div class="win-title">
+        <span>Image Viewer 2 <small id="v2-meta"></small></span>
+        <span>
+          <select id="v2-photo"></select>
+          <button id="v2-fit" title="Fit photo">Fit</button>
+        </span>
+      </div>
+      <div class="canvas-wrap"><canvas id="cv2"></canvas></div>
+    </div>
+  </div>
+
+  <!-- 3D World Viewer -->
+  <div id="world-win" class="win">
+    <div class="win-title">
+      <span>World Viewer <small id="world-mode-lbl">(Solid + Cameras)</small></span>
+      <span>
+        <button id="w-look" title="View through selected camera">Look Through Cam</button>
+        <button id="w-reset">Reset Orbit</button>
+      </span>
+    </div>
+    <div class="canvas-wrap"><canvas id="cvw"></canvas></div>
+    <div id="world-bar">Orbit: drag | Pan: Shift+drag | Zoom: wheel | Click camera frustum or 3D edge</div>
+  </div>
+
+  <!-- Bottom Center Forms (Features/Model & Camera Form) -->
+  <div id="forms-col">
+    <div class="win">
+      <div class="win-title">
+        <span>Features &amp; Block Inspector</span>
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="feats">Features</button>
+          <button class="tab-btn" data-tab="dims">Dims</button>
+          <button class="tab-btn" data-tab="checks">Checks</button>
+        </div>
+      </div>
+      <div id="tab-feats" class="tab-pane active">
+        <div style="display:flex;gap:4px;padding:3px 6px;border-bottom:1px solid var(--border);background:var(--panel-dark)">
+          <select id="set-sel" style="flex:1"></select>
+          <button id="b-undo" title="Undo last action">Undo</button>
+        </div>
+        <div id="feat-list" class="scroll"></div>
+      </div>
+      <div id="tab-dims" class="tab-pane scroll"></div>
+      <div id="tab-checks" class="tab-pane scroll"></div>
+    </div>
+
+    <div class="win">
+      <div class="win-title"><span>Camera Parameters <small id="cam-sel-name"></small></span></div>
+      <div id="cam-form" class="scroll"></div>
+    </div>
+  </div>
+
+  <!-- Bottom Right Main Facade Project Window -->
+  <div id="main-win" class="win">
+    <div class="win-title">
+      <span>FACADE / Dioptrice Project <small id="proj-rms"></small></span>
+      <label style="cursor:pointer;font-weight:400;color:#9ed9ff">+Local Photo<input id="local-file" type="file" accept="image/*" hidden></label>
+    </div>
+    <div class="main-body">
+      <div id="photo-list" class="scroll"></div>
+      <div class="main-side">
+        <button id="b-init" title="Facade two-step initial estimate (Sec. 5.4.3)">Init Est (5.4.3)</button>
+        <button id="b-solve-model" class="solve">Solve Model</button>
+        <button id="b-solve-points" class="solve">Solve Points</button>
+        <label style="font-size:11px;display:flex;gap:4px;align-items:center;color:var(--muted)">
+          <input id="opt-qualify" type="checkbox"> qualify_ids
+        </label>
+        <div id="solve-summary" style="font-size:11px;color:var(--muted)">No solve run yet.</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="status-line">
+    <span id="stat-msg">Ready.</span>
+    <span>Keys: V=Move, P=Point, E=Edge, C=Link, X=Del, N=NotVis, R=Reproj, W=Wire, D=Dual, L=CamView</span>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const APP = {
+  project: null,
+  activeSet: 'default',
+  activeFeature: null,
+  tool: 'select', // select | point | edge | corr | del
+  showReproj: true,
+  wireMode: false,
+  dualView: false,
+  selectedCam: null,
+  selectedEdge: null,
+  marksCache: {}, // key `${photo}|${set}` -> {points, edges, states, width, height}
+  reprojCache: {}, // photo -> {edges, points}
+  images: {}, // photo -> Image
+  samplers: {}, // photo -> {canvas, ctx}
+  viewers: [
+    { id: 0, photo: null, cam: { s: 1, x: 0, y: 0, fit: false }, drag: null, hover: null, pendingEdge: null },
+    { id: 1, photo: null, cam: { s: 1, x: 0, y: 0, fit: false }, drag: null, hover: null, pendingEdge: null },
+  ],
+  activeViewer: 0,
+  undoStack: [],
+  world: {
+    yaw: 0.65,
+    pitch: -0.42,
+    dist: 1200,
+    target: [0, 0, 0],
+    lookCam: null, // photo_id if looking through camera
+    drag: null,
+    pickedEdges: [],
+    pickedCams: [],
+  },
+};
+
+function setStatus(msg, isErr = false) {
+  const el = $('stat-msg');
+  el.textContent = msg;
+  el.style.color = isErr ? '#ff8888' : '#b7c4d6';
+}
+
+function marksKey(photo, fset) { return `${photo}|${fset}`; }
+
+function getMarksObj(photo, fset) {
+  const k = marksKey(photo, fset);
+  if (!APP.marksCache[k]) {
+    APP.marksCache[k] = {
+      tool: 'dioptrice_marker v1',
+      set: fset,
+      photo,
+      width: null,
+      height: null,
+      points: {},
+      edges: {},
+    };
+  }
+  return APP.marksCache[k];
+}
+
+function currentFeatureMeta(fid) {
+  const list = (APP.project?.feature_sets || {})[APP.activeSet] || [];
+  return list.find(f => f[0] === fid) || [fid, APP.activeSet, fid, [0, 0]];
+}
+
+function isEdgeFeature(fid) {
+  if (!fid) return false;
+  if (fid.includes('_e') || fid.includes('_E')) return true;
+  const edIds = new Set((APP.project?.model?.edges || []).map(e => e.id));
+  return edIds.has(fid);
+}
+
+async function fetchProject() {
+  const r = await fetch('/api/project');
+  APP.project = await r.json();
+  if (!APP.activeSet || !(APP.activeSet in (APP.project.feature_sets || {}))) {
+    APP.activeSet = APP.project.default_set || Object.keys(APP.project.feature_sets || {})[0] || 'default';
+  }
+  const fList = (APP.project.feature_sets || {})[APP.activeSet] || [];
+  if (!APP.activeFeature && fList.length) APP.activeFeature = fList[0][0];
+
+  // Auto-open first photo(s) on initial boot
+  const photos = APP.project.photos || [];
+  if (!APP.viewers[0].photo && photos.length) {
+    await openPhotoInViewer(0, photos[0].id);
+    if (photos.length > 1) await openPhotoInViewer(1, photos[1].id);
+  } else {
+    for (const v of APP.viewers) {
+      if (v.photo) await loadReproj(v.photo);
+    }
+  }
+  if (!APP.selectedCam && APP.project.solve?.cameras) {
+    APP.selectedCam = Object.keys(APP.project.solve.cameras)[0] || null;
+  }
+  fitWorldTargetToScene();
+  renderAllUI();
+}
+
+async function ensureImageLoaded(photoId) {
+  if (APP.images[photoId]) return APP.images[photoId];
+  const pInfo = (APP.project?.photos || []).find(p => p.id === photoId);
+  if (!pInfo || !pInfo.has_image) return null;
+  return new Promise(resolve => {
+    const im = new Image();
+    im.onload = () => {
+      APP.images[photoId] = im;
+      const off = document.createElement('canvas');
+      off.width = im.width;
+      off.height = im.height;
+      const ctx = off.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(im, 0, 0);
+      APP.samplers[photoId] = { canvas: off, ctx };
+      resolve(im);
+    };
+    im.onerror = () => resolve(null);
+    im.src = '/api/image?photo=' + encodeURIComponent(photoId);
+  });
+}
+
+async function loadMarks(photoId, fset) {
+  const r = await fetch(`/api/marks?photo=${encodeURIComponent(photoId)}&set=${encodeURIComponent(fset)}`);
+  if (r.ok) {
+    const data = await r.json();
+    APP.marksCache[marksKey(photoId, fset)] = {
+      tool: 'dioptrice_marker v1',
+      set: fset,
+      photo: photoId,
+      width: data.width || null,
+      height: data.height || null,
+      camera: data.camera || undefined,
+      hardware: data.hardware || undefined,
+      points: data.points || {},
+      edges: data.edges || {},
+    };
+  }
+}
+
+async function saveMarks(photoId, fset) {
+  const m = getMarksObj(photoId, fset);
+  const im = APP.images[photoId];
+  if (im && (!m.width || !m.height)) {
+    m.width = im.width;
+    m.height = im.height;
+  }
+  if (!m.width || !m.height) {
+    const cam = APP.project?.solve?.cameras?.[photoId];
+    if (cam) { m.width = cam.width; m.height = cam.height; }
+  }
+  m.saved = new Date().toISOString();
+  const r = await fetch('/api/marks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ photo: photoId, set: fset, data: m }),
+  });
+  const res = await r.json();
+  if (!r.ok) setStatus('Save failed: ' + (res.error || r.status), true);
+  else setStatus(`Saved ${res.saved}`);
+}
+
+async function loadReproj(photoId) {
+  const r = await fetch('/api/reproject?photo=' + encodeURIComponent(photoId));
+  if (r.ok) APP.reprojCache[photoId] = await r.json();
+}
+
+async function openPhotoInViewer(vIdx, photoId) {
+  const v = APP.viewers[vIdx];
+  v.photo = photoId;
+  v.cam.fit = false;
+  v.pendingEdge = null;
+  await Promise.all([
+    ensureImageLoaded(photoId),
+    loadMarks(photoId, APP.activeSet),
+    loadReproj(photoId),
+  ]);
+  if (APP.project?.solve?.cameras?.[photoId]) APP.selectedCam = photoId;
+  renderAllUI();
+}
+
+function fitViewerCamera(vIdx) {
+  const v = APP.viewers[vIdx];
+  const cv = $(vIdx === 0 ? 'cv1' : 'cv2');
+  const im = v.photo ? APP.images[v.photo] : null;
+  if (!im || !cv.width || !cv.height) return;
+  const s = Math.min(cv.width / im.width, cv.height / im.height);
+  v.cam = {
+    s,
+    x: (cv.width - im.width * s) / 2,
+    y: (cv.height - im.height * s) / 2,
+    fit: true,
+  };
+}
+
+function drawImageViewer(vIdx) {
+  const v = APP.viewers[vIdx];
+  const cv = $(vIdx === 0 ? 'cv1' : 'cv2');
+  const p = cv.parentElement;
+  if (cv.width !== p.clientWidth || cv.height !== p.clientHeight) {
+    cv.width = p.clientWidth;
+    cv.height = p.clientHeight;
+  }
+  const g = cv.getContext('2d');
+  g.fillStyle = '#101216';
+  g.fillRect(0, 0, cv.width, cv.height);
+  if (!v.photo) {
+    g.fillStyle = '#778';
+    g.fillText('No photo loaded', 16, 28);
+    return;
+  }
+  const im = APP.images[v.photo];
+  if (im && !v.cam.fit) fitViewerCamera(vIdx);
+  if (im) {
+    g.drawImage(im, v.cam.x, v.cam.y, im.width * v.cam.s, im.height * v.cam.s);
+  }
+
+  const toScreen = (px, py) => [v.cam.x + px * v.cam.s, v.cam.y + py * v.cam.s];
+
+  // Reprojection wireframe overlay (Facade Fig. 5.2a / Fig. 5.7)
+  const rep = APP.reprojCache[v.photo];
+  if (APP.showReproj && rep && rep.posed) {
+    g.save();
+    g.lineWidth = 1.5;
+    for (const ed of rep.edges || []) {
+      const [x1, y1] = toScreen(ed.x1, ed.y1);
+      const [x2, y2] = toScreen(ed.x2, ed.y2);
+      const isSel = ed.id === APP.selectedEdge || ed.id === APP.activeFeature;
+      g.strokeStyle = isSel ? '#00f6ff' : '#35e86c';
+      g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+    }
+    for (const pt of rep.points || []) {
+      const [x, y] = toScreen(pt.x, pt.y);
+      g.fillStyle = pt.kind === 'ref' ? '#38b6ff' : '#35e86c';
+      g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill();
+    }
+    g.restore();
+  }
+
+  // Placed marks overlay (shadowed crisp crosshairs/segments)
+  const m = getMarksObj(v.photo, APP.activeSet);
+  g.save();
+  for (const [fid, ent] of Object.entries(m.points || {})) {
+    if (!ent || ent.visible !== true) continue;
+    const [sx, sy] = toScreen(ent.x, ent.y);
+    const active = fid === APP.activeFeature || (v.hover && v.hover.fid === fid);
+    g.strokeStyle = '#000'; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(sx - 8, sy); g.lineTo(sx + 8, sy); g.moveTo(sx, sy - 8); g.lineTo(sx, sy + 8); g.stroke();
+    g.strokeStyle = active ? '#ffea00' : '#ff55cc'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(sx - 8, sy); g.lineTo(sx + 8, sy); g.moveTo(sx, sy - 8); g.lineTo(sx, sy + 8); g.stroke();
+    g.fillStyle = active ? '#ffea00' : '#fff';
+    g.font = '11px sans-serif';
+    g.fillText(fid, sx + 7, sy - 5);
+  }
+  for (const [fid, ent] of Object.entries(m.edges || {})) {
+    if (!ent || ent.visible !== true || !Array.isArray(ent.points) || ent.points.length < 2) continue;
+    const active = fid === APP.activeFeature || fid === APP.selectedEdge || (v.hover && v.hover.fid === fid);
+    const pts = ent.points.map(q => toScreen(q.x, q.y));
+    g.strokeStyle = '#000'; g.lineWidth = 4;
+    g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); pts.slice(1).forEach(q => g.lineTo(q[0], q[1])); g.stroke();
+    g.strokeStyle = active ? '#ffea00' : '#4fa3ff'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); pts.slice(1).forEach(q => g.lineTo(q[0], q[1])); g.stroke();
+    for (const q of pts) {
+      g.fillStyle = active ? '#ffea00' : '#9ed9ff';
+      g.fillRect(q[0] - 3, q[1] - 3, 6, 6);
+    }
+    g.fillStyle = active ? '#ffea00' : '#cde4ff';
+    g.fillText(fid, (pts[0][0] + pts[1][0]) / 2 + 6, (pts[0][1] + pts[1][1]) / 2 - 4);
+  }
+  if (v.pendingEdge && v.pendingEdge.fid) {
+    const [sx, sy] = toScreen(v.pendingEdge.x, v.pendingEdge.y);
+    g.fillStyle = '#ffea00';
+    g.beginPath(); g.arc(sx, sy, 4, 0, 7); g.fill();
+  }
+  g.restore();
+
+  const metaEl = $(vIdx === 0 ? 'v1-meta' : 'v2-meta');
+  const cam = APP.project?.solve?.cameras?.[v.photo];
+  metaEl.textContent = cam ? `(rms ${cam.rms_px2000.toFixed(2)} px, f=${Math.round(cam.f_px)})` : '(unposed)';
+}
+
+function hitTestViewer(vIdx, sx, sy) {
+  const v = APP.viewers[vIdx];
+  if (!v.photo) return null;
+  const m = getMarksObj(v.photo, APP.activeSet);
+  const toScreen = (px, py) => [v.cam.x + px * v.cam.s, v.cam.y + py * v.cam.s];
+  let best = null, bestD = 12;
+
+  for (const [fid, ent] of Object.entries(m.points || {})) {
+    if (!ent || ent.visible !== true) continue;
+    const [qx, qy] = toScreen(ent.x, ent.y);
+    const d = Math.hypot(qx - sx, qy - sy);
+    if (d < bestD) { bestD = d; best = { kind: 'point', fid, ptIdx: 0 }; }
+  }
+  for (const [fid, ent] of Object.entries(m.edges || {})) {
+    if (!ent || ent.visible !== true || !Array.isArray(ent.points)) continue;
+    ent.points.forEach((q, idx) => {
+      const [qx, qy] = toScreen(q.x, q.y);
+      const d = Math.hypot(qx - sx, qy - sy);
+      if (d < bestD) { bestD = d; best = { kind: 'edge', fid, ptIdx: idx }; }
+    });
+  }
+  return best;
+}
+
+function setupImageViewerEvents(vIdx) {
+  const cv = $(vIdx === 0 ? 'cv1' : 'cv2');
+  const v = APP.viewers[vIdx];
+
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = cv.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    const k = e.deltaY < 0 ? 1.25 : 0.8;
+    v.cam.x = mx - (mx - v.cam.x) * k;
+    v.cam.y = my - (my - v.cam.y) * k;
+    v.cam.s *= k;
+    drawImageViewer(vIdx);
+  }, { passive: false });
+
+  cv.addEventListener('mousedown', e => {
+    APP.activeViewer = vIdx;
+    const r = cv.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    if (e.button === 1 || e.altKey) {
+      v.drag = { mode: 'pan', sx: e.clientX, sy: e.clientY, cx: v.cam.x, cy: v.cam.y, moved: false };
+      return;
+    }
+    const hit = hitTestViewer(vIdx, mx, my);
+    if (APP.tool === 'select' && hit) {
+      APP.activeFeature = hit.fid;
+      v.drag = { mode: 'vertex', hit, sx: e.clientX, sy: e.clientY, moved: false };
+      renderFeatureList();
+      drawImageViewer(vIdx);
+      drawWorldViewer();
+      return;
+    }
+    v.drag = { mode: 'pan-or-click', sx: e.clientX, sy: e.clientY, cx: v.cam.x, cy: v.cam.y, moved: false };
+  });
+
+  window.addEventListener('mousemove', e => {
+    const r = cv.getBoundingClientRect();
+    if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom && vIdx === 0) {
+      updateImageInfo(vIdx, e.clientX - r.left, e.clientY - r.top);
+    }
+    if (!v.drag) return;
+    const dx = e.clientX - v.drag.sx, dy = e.clientY - v.drag.sy;
+    if (Math.hypot(dx, dy) > 3) v.drag.moved = true;
+    if (v.drag.mode === 'vertex' && v.photo) {
+      const r2 = cv.getBoundingClientRect();
+      const px = +( (e.clientX - r2.left - v.cam.x) / v.cam.s ).toFixed(2);
+      const py = +( (e.clientY - r2.top - v.cam.y) / v.cam.s ).toFixed(2);
+      const m = getMarksObj(v.photo, APP.activeSet);
+      if (v.drag.hit.kind === 'point' && m.points[v.drag.hit.fid]) {
+        m.points[v.drag.hit.fid].x = px; m.points[v.drag.hit.fid].y = py;
+      } else if (v.drag.hit.kind === 'edge' && m.edges[v.drag.hit.fid]) {
+        m.edges[v.drag.hit.fid].points[v.drag.hit.ptIdx] = { x: px, y: py };
+      }
+      drawImageViewer(vIdx);
+    } else if (v.drag.moved) {
+      v.cam.x = v.drag.cx + dx;
+      v.cam.y = v.drag.cy + dy;
+      drawImageViewer(vIdx);
+    }
+  });
+
+  window.addEventListener('mouseup', async e => {
+    if (!v.drag) return;
+    const d = v.drag;
+    v.drag = null;
+    if (d.mode === 'vertex') {
+      if (d.moved && v.photo) {
+        await saveMarks(v.photo, APP.activeSet);
+        renderFeatureList();
+      }
+      return;
+    }
+    if (d.moved || !v.photo) return;
+    const r = cv.getBoundingClientRect();
+    const sx = e.clientX - r.left, sy = e.clientY - r.top;
+    const px = +((sx - v.cam.x) / v.cam.s).toFixed(2);
+    const py = +((sy - v.cam.y) / v.cam.s).toFixed(2);
+    await handleImageClick(vIdx, sx, sy, px, py);
+  });
+}
+
+function updateImageInfo(vIdx, sx, sy) {
+  const v = APP.viewers[vIdx];
+  const im = v.photo ? APP.images[v.photo] : null;
+  const samp = v.photo ? APP.samplers[v.photo] : null;
+  if (!im || !samp) { $('cursor-info').textContent = 'XY: — , RGB: —'; return; }
+  const ix = Math.floor((sx - v.cam.x) / v.cam.s);
+  const iy = Math.floor((sy - v.cam.y) / v.cam.s);
+  if (ix < 0 || iy < 0 || ix >= im.width || iy >= im.height) {
+    $('cursor-info').textContent = 'XY: out , RGB: —';
+    return;
+  }
+  const pix = samp.ctx.getImageData(ix, iy, 1, 1).data;
+  $('rgb-swatch').style.background = `rgb(${pix[0]},${pix[1]},${pix[2]})`;
+  $('cursor-info').textContent = `X:${ix} Y:${iy} RGB:(${pix[0]},${pix[1]},${pix[2]})`;
+  const lg = $('loupe').getContext('2d');
+  lg.imageSmoothingEnabled = false;
+  lg.clearRect(0, 0, 24, 11);
+  lg.drawImage(samp.canvas, Math.max(0, ix - 4), Math.max(0, iy - 2), 9, 5, 0, 0, 24, 11);
+}
+
+function advancePendingFeature() {
+  const fList = (APP.project?.feature_sets || {})[APP.activeSet] || [];
+  const v = APP.viewers[APP.activeViewer];
+  if (!fList.length || !v.photo) return;
+  const m = getMarksObj(v.photo, APP.activeSet);
+  const curIdx = Math.max(0, fList.findIndex(f => f[0] === APP.activeFeature));
+  for (let k = 1; k <= fList.length; k++) {
+    const cand = fList[(curIdx + k) % fList.length][0];
+    if (!m.points[cand] && !m.edges[cand]) { APP.activeFeature = cand; return; }
+  }
+}
+
+async function handleImageClick(vIdx, sx, sy, px, py) {
+  const v = APP.viewers[vIdx];
+  const m = getMarksObj(v.photo, APP.activeSet);
+  const hit = hitTestViewer(vIdx, sx, sy);
+
+  if (APP.tool === 'del') {
+    if (!hit) return;
+    APP.undoStack.push({ photo: v.photo, fset: APP.activeSet, snapshot: JSON.stringify(m) });
+    if (hit.kind === 'point') delete m.points[hit.fid];
+    else delete m.edges[hit.fid];
+    await saveMarks(v.photo, APP.activeSet);
+    renderFeatureList(); drawImageViewer(vIdx);
+    return;
+  }
+
+  if (APP.tool === 'select') {
+    if (hit) {
+      APP.activeFeature = hit.fid;
+      if (hit.kind === 'edge') APP.selectedEdge = hit.fid;
+      renderFeatureList(); drawImageViewer(vIdx); drawWorldViewer();
+    }
+    return;
+  }
+
+  let fid = APP.activeFeature;
+  if (APP.tool === 'corr' && APP.selectedEdge) fid = APP.selectedEdge;
+  if (!fid) return;
+  const meta = currentFeatureMeta(fid);
+  const wantEdge = APP.tool === 'edge' || (APP.tool === 'corr' && isEdgeFeature(fid)) || isEdgeFeature(fid);
+
+  APP.undoStack.push({ photo: v.photo, fset: APP.activeSet, snapshot: JSON.stringify(m) });
+  if (wantEdge) {
+    if (!v.pendingEdge || v.pendingEdge.fid !== fid) {
+      v.pendingEdge = { fid, x: px, y: py };
+      setStatus(`Edge ${fid}: placed endpoint 1 (${px}, ${py}); click endpoint 2`);
+      drawImageViewer(vIdx);
+      return;
+    }
+    m.edges[fid] = {
+      group: meta[1],
+      visible: true,
+      points: [{ x: v.pendingEdge.x, y: v.pendingEdge.y }, { x: px, y: py }],
+    };
+    v.pendingEdge = null;
+    if (APP.tool !== 'corr') advancePendingFeature();
+    await saveMarks(v.photo, APP.activeSet);
+    renderFeatureList(); drawImageViewer(vIdx); drawWorldViewer();
+  } else {
+    m.points[fid] = { group: meta[1], x: px, y: py, visible: true };
+    if (APP.tool !== 'corr') advancePendingFeature();
+    await saveMarks(v.photo, APP.activeSet);
+    renderFeatureList(); drawImageViewer(vIdx); drawWorldViewer();
+  }
+}
+
+// ---------- 3D World Viewer (Facade Camera View & Model Orbit) ----------
+function fitWorldTargetToScene() {
+  const pts = [];
+  for (const ed of APP.project?.model?.edges || []) { pts.push(ed.p0, ed.p1); }
+  if (APP.project?.reference?.points) {
+    for (const v of Object.values(APP.project.reference.points)) pts.push(v.xyz);
+  }
+  for (const v of Object.values(APP.project?.solve?.points || {})) pts.push(v);
+  if (!pts.length) { APP.world.target = [0, 0, 0]; APP.world.dist = 1000; return; }
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (const p of pts) {
+    for (let i = 0; i < 3; i++) { if (p[i] < mn[i]) mn[i] = p[i]; if (p[i] > mx[i]) mx[i] = p[i]; }
+  }
+  APP.world.target = [(mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2];
+  const diag = Math.hypot(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]);
+  APP.world.dist = Math.max(diag * 2.1, 300);
+}
+
+function worldProjMatrix(W, H) {
+  if (APP.world.lookCam && APP.project?.solve?.cameras?.[APP.world.lookCam]) {
+    const cam = APP.project.solve.cameras[APP.world.lookCam];
+    // Reconstruct R from Rodrigues rvec cleanly
+    const rv = cam.rvec;
+    const th = Math.hypot(rv[0], rv[1], rv[2]);
+    let R = [[1,0,0],[0,1,0],[0,0,1]];
+    if (th > 1e-12) {
+      const kx = rv[0]/th, ky = rv[1]/th, kz = rv[2]/th;
+      const c = Math.cos(th), s = Math.sin(th), v = 1 - c;
+      R = [
+        [c + kx*kx*v, kx*ky*v - kz*s, kx*kz*v + ky*s],
+        [ky*kx*v + kz*s, c + ky*ky*v, ky*kz*v - kx*s],
+        [kz*kx*v - ky*s, kz*ky*v + kx*s, c + kz*kz*v],
+      ];
+    }
+    const scale = Math.min(W / cam.width, H / cam.height);
+    const f = cam.f_px * scale;
+    const cx = W / 2 + cam.pp_offset[0] * scale;
+    const cy = H / 2 + cam.pp_offset[1] * scale;
+    return p => {
+      const xc = R[0][0]*p[0] + R[0][1]*p[1] + R[0][2]*p[2] + cam.t[0];
+      const yc = R[1][0]*p[0] + R[1][1]*p[1] + R[1][2]*p[2] + cam.t[1];
+      const zc = R[2][0]*p[0] + R[2][1]*p[1] + R[2][2]*p[2] + cam.t[2];
+      if (zc <= 10) return null;
+      return [cx + f * xc / zc, cy + f * yc / zc, zc];
+    };
+  }
+  const cy = Math.cos(APP.world.yaw), sy = Math.sin(APP.world.yaw);
+  const cp = Math.cos(APP.world.pitch), sp = Math.sin(APP.world.pitch);
+  const tx = APP.world.target[0], ty = APP.world.target[1], tz = APP.world.target[2];
+  const f = Math.min(W, H) * 1.1;
+  return p => {
+    const x = p[0] - tx, y = p[1] - ty, z = p[2] - tz;
+    const x1 = cy * x + sy * z;
+    const z1 = -sy * x + cy * z;
+    const y2 = cp * y - sp * z1;
+    const z2 = sp * y + cp * z1 + APP.world.dist;
+    if (z2 <= 10) return null;
+    return [W / 2 + f * x1 / z2, H / 2 + f * y2 / z2, z2];
+  };
+}
+
+function drawWorldViewer() {
+  const cv = $('cvw');
+  const par = cv.parentElement;
+  if (cv.width !== par.clientWidth || cv.height !== par.clientHeight) {
+    cv.width = par.clientWidth; cv.height = par.clientHeight;
+  }
+  const g = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  g.fillStyle = '#3d4c5c';
+  g.fillRect(0, 0, W, H);
+
+  const proj = worldProjMatrix(W, H);
+  APP.world.pickedEdges = [];
+  APP.world.pickedCams = [];
+
+  // Ground grid & axis triad at target
+  g.strokeStyle = 'rgba(255,255,255,0.08)'; g.lineWidth = 1;
+  const gridStep = Math.max(100, Math.round(APP.world.dist / 10 / 50) * 50);
+  for (let i = -5; i <= 5; i++) {
+    const a = proj([i * gridStep, 0, -5 * gridStep]), b = proj([i * gridStep, 0, 5 * gridStep]);
+    if (a && b) { g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); }
+    const c = proj([-5 * gridStep, 0, i * gridStep]), d = proj([5 * gridStep, 0, i * gridStep]);
+    if (c && d) { g.beginPath(); g.moveTo(c[0], c[1]); g.lineTo(d[0], d[1]); g.stroke(); }
+  }
+
+  // Solid primitive faces (Painter's algorithm depth sort)
+  const mod = APP.project?.model;
+  if (mod && !APP.wireMode) {
+    const tris = [];
+    for (const f of mod.faces || []) {
+      const q = f.pts.map(proj);
+      if (q.some(v => !v)) continue;
+      const zAvg = q.reduce((s, v) => s + v[2], 0) / q.length;
+      // Compute screen normal / simple lighting in world
+      const p0 = f.pts[0], p1 = f.pts[1], p2 = f.pts[2];
+      const u = [p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]];
+      const v = [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]];
+      const n = [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
+      const nl = Math.hypot(n[0], n[1], n[2]) || 1;
+      const shade = 0.45 + 0.55 * Math.abs((0.5*n[0] - 0.7*n[1] + 0.5*n[2]) / nl);
+      tris.push({ q, zAvg, shade });
+    }
+    tris.sort((a, b) => b.zAvg - a.zAvg);
+    for (const t of tris) {
+      g.fillStyle = `rgb(${Math.round(50*t.shade)}, ${Math.round(165*t.shade)}, ${Math.round(70*t.shade)})`;
+      g.strokeStyle = 'rgba(20,55,28,0.6)';
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(t.q[0][0], t.q[0][1]);
+      for (let i = 1; i < t.q.length; i++) g.lineTo(t.q[i][0], t.q[i][1]);
+      g.closePath();
+      g.fill();
+      g.stroke();
+    }
+  }
+
+  // Clickable 3D model edges
+  if (mod) {
+    for (const ed of mod.edges || []) {
+      const a = proj(ed.p0), b = proj(ed.p1);
+      if (!a || !b) continue;
+      const sel = ed.id === APP.selectedEdge || ed.id === APP.activeFeature;
+      if (APP.wireMode || sel) {
+        g.strokeStyle = sel ? '#ffea00' : '#8ef59a';
+        g.lineWidth = sel ? 2.8 : 1.3;
+        g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+      }
+      APP.world.pickedEdges.push({ id: ed.id, x1: a[0], y1: a[1], x2: b[0], y2: b[1] });
+    }
+  }
+
+  // Reference + solved 3D points
+  if (APP.project?.reference?.points) {
+    for (const [fid, info] of Object.entries(APP.project.reference.points)) {
+      const p = proj(info.xyz); if (!p) continue;
+      g.fillStyle = '#40c4ff'; g.fillRect(p[0] - 2.5, p[1] - 2.5, 5, 5);
+    }
+  }
+  for (const [fid, xyz] of Object.entries(APP.project?.solve?.points || {})) {
+    const p = proj(xyz); if (!p) continue;
+    g.fillStyle = fid === APP.activeFeature ? '#ffea00' : '#ffb84d';
+    g.beginPath(); g.arc(p[0], p[1], 3, 0, 7); g.fill();
+  }
+
+  // Recovered Cameras (pyramids)
+  const cams = APP.project?.solve?.cameras || {};
+  const pyrSize = Math.max(APP.world.dist * 0.04, 25);
+  for (const [pid, cam] of Object.entries(cams)) {
+    if (pid === APP.world.lookCam) continue;
+    const c = cam.centre;
+    const pc = proj(c);
+    if (!pc) continue;
+    const rv = cam.rvec;
+    const th = Math.hypot(rv[0], rv[1], rv[2]);
+    let R = [[1,0,0],[0,1,0],[0,0,1]];
+    if (th > 1e-12) {
+      const kx = rv[0]/th, ky = rv[1]/th, kz = rv[2]/th;
+      const co = Math.cos(th), si = Math.sin(th), vv = 1 - co;
+      R = [
+        [co + kx*kx*vv, kx*ky*vv - kz*si, kx*kz*vv + ky*si],
+        [ky*kx*vv + kz*si, co + ky*ky*vv, ky*kz*vv - kx*si],
+        [kz*kx*vv - ky*si, kz*ky*vv + kx*si, co + kz*kz*vv],
+      ];
+    }
+    const camToWorld = v => [
+      c[0] + R[0][0]*v[0] + R[1][0]*v[1] + R[2][0]*v[2],
+      c[1] + R[0][1]*v[0] + R[1][1]*v[1] + R[2][1]*v[2],
+      c[2] + R[0][2]*v[0] + R[1][2]*v[1] + R[2][2]*v[2],
+    ];
+    const hw = pyrSize * 0.65, hh = pyrSize * 0.48, d = pyrSize * 1.15;
+    const corners = [[-hw,-hh,d],[hw,-hh,d],[hw,hh,d],[-hw,hh,d]].map(v => proj(camToWorld(v)));
+    const sel = pid === APP.selectedCam;
+    g.strokeStyle = sel ? '#ffea00' : '#ff6b4a';
+    g.lineWidth = sel ? 2.2 : 1.2;
+    if (corners.every(Boolean)) {
+      corners.forEach(q => { g.beginPath(); g.moveTo(pc[0], pc[1]); g.lineTo(q[0], q[1]); g.stroke(); });
+      g.beginPath(); g.moveTo(corners[0][0], corners[0][1]);
+      corners.slice(1).forEach(q => g.lineTo(q[0], q[1])); g.closePath(); g.stroke();
+    }
+    g.fillStyle = sel ? '#ffea00' : '#ffd2c4';
+    g.font = '10px sans-serif';
+    g.fillText(pid, pc[0] + 5, pc[1] - 4);
+    APP.world.pickedCams.push({ id: pid, x: pc[0], y: pc[1] });
+  }
+
+  $('world-mode-lbl').textContent = `(${APP.wireMode ? 'Wireframe' : 'Solid'}${APP.world.lookCam ? ' @ ' + APP.world.lookCam : ''})`;
+  if (APP.selectedCam && cams[APP.selectedCam]) {
+    const cm = cams[APP.selectedCam];
+    $('world-bar').textContent = `${APP.selectedCam}: (${cm.centre.map(v => v.toFixed(1)).join(', ')}) | f ${cm.f_px.toFixed(0)} px | rms ${cm.rms_px2000.toFixed(2)} px`;
+  }
+}
+
+function setupWorldViewerEvents() {
+  const cv = $('cvw');
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    APP.world.lookCam = null;
+    APP.world.dist *= (e.deltaY > 0 ? 1.15 : 0.87);
+    drawWorldViewer();
+  }, { passive: false });
+
+  cv.addEventListener('mousedown', e => {
+    APP.world.drag = { sx: e.clientX, sy: e.clientY, yaw: APP.world.yaw, pitch: APP.world.pitch, shift: e.shiftKey || e.button === 2, moved: false };
+  });
+
+  window.addEventListener('mousemove', e => {
+    const d = APP.world.drag;
+    if (!d) return;
+    const dx = e.clientX - d.sx, dy = e.clientY - d.sy;
+    if (Math.hypot(dx, dy) > 3) d.moved = true;
+    if (d.moved) {
+      APP.world.lookCam = null;
+      if (d.shift) {
+        const s = APP.world.dist * 0.002;
+        const cy = Math.cos(APP.world.yaw), sy = Math.sin(APP.world.yaw);
+        APP.world.target[0] -= (dx * cy) * s;
+        APP.world.target[2] += (dx * sy) * s;
+        APP.world.target[1] -= dy * s;
+        d.sx = e.clientX; d.sy = e.clientY;
+      } else {
+        APP.world.yaw = d.yaw + dx * 0.008;
+        APP.world.pitch = Math.max(-1.45, Math.min(1.45, d.pitch + dy * 0.008));
+      }
+      drawWorldViewer();
+    }
+  });
+
+  window.addEventListener('mouseup', e => {
+    const d = APP.world.drag;
+    if (!d) return;
+    APP.world.drag = null;
+    if (d.moved) return;
+    const r = cv.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+
+    // Pick camera frustum first
+    let bestC = null, bestCD = 14;
+    for (const c of APP.world.pickedCams) {
+      const dist = Math.hypot(c.x - mx, c.y - my);
+      if (dist < bestCD) { bestCD = dist; bestC = c.id; }
+    }
+    if (bestC) {
+      APP.selectedCam = bestC;
+      renderCameraForm(); drawWorldViewer();
+      return;
+    }
+
+    // Pick 3D model edge
+    let bestE = null, bestED = 10;
+    for (const ed of APP.world.pickedEdges) {
+      const vx = ed.x2 - ed.x1, vy = ed.y2 - ed.y1;
+      const l2 = vx*vx + vy*vy || 1;
+      const t = Math.max(0, Math.min(1, ((mx - ed.x1)*vx + (my - ed.y1)*vy) / l2));
+      const dist = Math.hypot(mx - (ed.x1 + t*vx), my - (ed.y1 + t*vy));
+      if (dist < bestED) { bestED = dist; bestE = ed.id; }
+    }
+    if (bestE) {
+      APP.selectedEdge = bestE;
+      APP.activeFeature = bestE;
+      renderFeatureList(); drawWorldViewer();
+      drawImageViewer(0); if (APP.dualView) drawImageViewer(1);
+      setStatus(`Selected model edge ${bestE}`);
+    }
+  });
+}
+
+// ---------- UI Rendering ----------
+function renderFeatureList() {
+  const sel = $('set-sel');
+  const sets = Object.keys(APP.project?.feature_sets || {});
+  sel.innerHTML = sets.map(s => `<option value="${s}" ${s === APP.activeSet ? 'selected' : ''}>${s}</option>`).join('');
+  const fList = (APP.project?.feature_sets || {})[APP.activeSet] || [];
+  const p = APP.viewers[APP.activeViewer].photo;
+  const m = p ? getMarksObj(p, APP.activeSet) : { points: {}, edges: {} };
+
+  $('feat-list').innerHTML = fList.map(f => {
+    const fid = f[0];
+    const pe = m.points[fid], ee = m.edges[fid];
+    const done = (pe && pe.visible === true) || (ee && ee.visible === true && ee.points?.length >= 2);
+    const nv = (pe && pe.visible === false && !pe.pending) || (ee && ee.visible === false && !ee.pending);
+    const cls = (fid === APP.activeFeature ? 'sel ' : '') + (done ? 'done' : nv ? 'nv' : '');
+    const tag = done ? 'placed' : nv ? 'none' : '.';
+    return `<div class="feat-row ${cls}" data-fid="${fid}"><span>${fid}</span><span class="tag">${tag}</span></div>`;
+  }).join('');
+
+  $('feat-list').querySelectorAll('.feat-row').forEach(row => {
+    row.onclick = () => {
+      APP.activeFeature = row.dataset.fid;
+      if (isEdgeFeature(APP.activeFeature)) APP.selectedEdge = APP.activeFeature;
+      renderFeatureList(); drawWorldViewer();
+      drawImageViewer(0); if (APP.dualView) drawImageViewer(1);
+    };
+  });
+}
+
+function renderDimsAndChecks() {
+  const mod = APP.project?.model;
+  const solve = APP.project?.solve;
+  if (!mod) {
+    $('tab-dims').innerHTML = '<div style="color:var(--muted);padding:4px">No ModelSpec loaded.</div>';
+  } else {
+    const rows = Object.entries(mod.dims).map(([k, v]) => {
+      const sd = solve?.sd?.[k];
+      const sdTxt = sd === undefined ? '—' : sd === null ? 'UNCONSTR' : `±${sd.toFixed(2)}`;
+      return `<tr><td>${k}</td><td>${v.toFixed(2)} mm</td><td>${sdTxt}</td></tr>`;
+    }).join('');
+    $('tab-dims').innerHTML = `<table class="mini"><tr><th>Dim</th><th>Value</th><th>SD</th></tr>${rows}</table>`;
+  }
+
+  const chks = solve?.checks || [];
+  if (!chks.length) {
+    $('tab-checks').innerHTML = '<div style="color:var(--muted);padding:4px">No independent checks evaluated.</div>';
+  } else {
+    const rows = chks.map(c => {
+      const cls = c.passed === true ? 'pass' : c.passed === false ? 'fail' : '';
+      return `<tr><td>${c.name}</td><td>${c.measured_mm !== null ? c.measured_mm.toFixed(1) : '—'} / ${c.expected_mm.toFixed(1)}</td><td class="${cls}">${c.passed === true ? 'PASS' : c.passed === false ? 'FAIL' : '—'}</td></tr>`;
+    }).join('');
+    $('tab-checks').innerHTML = `<table class="mini"><tr><th>Check</th><th>Meas / Exp</th><th>Status</th></tr>${rows}</table>`;
+  }
+}
+
+function renderCameraForm() {
+  const cams = APP.project?.solve?.cameras || {};
+  const pid = APP.selectedCam;
+  $('cam-sel-name').textContent = pid ? `(${pid})` : '';
+  const cm = pid ? cams[pid] : null;
+  if (!cm) {
+    $('cam-form').innerHTML = '<div style="color:var(--muted);padding:4px">Select a posed camera in World Viewer or run Solve.</div>';
+    return;
+  }
+  const fields = [
+    ['X', cm.centre[0].toFixed(2)], ['RX', cm.euler_deg[0].toFixed(2) + '°'],
+    ['Y', cm.centre[1].toFixed(2)], ['RY', cm.euler_deg[1].toFixed(2) + '°'],
+    ['Z', cm.centre[2].toFixed(2)], ['RZ', cm.euler_deg[2].toFixed(2) + '°'],
+    ['f_px', cm.f_px.toFixed(1)], ['f0', cm.f_start_px.toFixed(1)],
+    ['pp_x', cm.pp_offset[0].toFixed(1)], ['pp_y', cm.pp_offset[1].toFixed(1)],
+    ['rms', cm.rms_px2000.toFixed(2) + ' px'], ['obs', `${cm.n_obs} (${cm.from_reference ? 'ref' : 'PnP'})`],
+  ];
+  $('cam-form').innerHTML = `<div class="kv-grid">${fields.map(([k, v]) => `<div class="kv-k">${k}</div><div class="kv-v">${v}</div>`).join('')}</div>`;
+}
+
+function renderPhotoList() {
+  const photos = APP.project?.photos || [];
+  const opts = photos.map(p => `<option value="${p.id}">${p.id}</option>`).join('');
+  $('v1-photo').innerHTML = opts;
+  $('v2-photo').innerHTML = opts;
+  if (APP.viewers[0].photo) $('v1-photo').value = APP.viewers[0].photo;
+  if (APP.viewers[1].photo) $('v2-photo').value = APP.viewers[1].photo;
+
+  $('photo-list').innerHTML = photos.map(p => {
+    const c1 = p.id === APP.viewers[0].photo ? 'p1 ' : '';
+    const c2 = (APP.dualView && p.id === APP.viewers[1].photo) ? 'p2' : '';
+    const badge = p.posed ? `rms ${p.rms_px2000.toFixed(1)}` : (p.sets.length ? p.sets.join(',') : 'unmarked');
+    return `<div class="photo-row ${c1}${c2}" data-pid="${p.id}"><span>${p.id}</span><small style="color:var(--muted)">${badge}</small></div>`;
+  }).join('');
+
+  $('photo-list').querySelectorAll('.photo-row').forEach(el => {
+    el.onclick = e => openPhotoInViewer(e.shiftKey || APP.activeViewer === 1 && APP.dualView ? 1 : 0, el.dataset.pid);
+  });
+
+  const s = APP.project?.solve;
+  if (s) {
+    const rms = s.overall_rms_px2000 ?? s.edge_rms_px2000;
+    $('proj-rms').textContent = rms != null ? `(${rms.toFixed(2)} px, ${Object.keys(s.cameras || {}).length} cams)` : '';
+    $('solve-summary').textContent = `Mode: ${s.mode} | ${Object.keys(s.cameras || {}).length} cams posed` + (rms != null ? ` | RMS ${rms.toFixed(2)} px` : '');
+  }
+}
+
+function renderAllUI() {
+  renderPhotoList();
+  renderFeatureList();
+  renderDimsAndChecks();
+  renderCameraForm();
+  drawImageViewer(0);
+  if (APP.dualView) drawImageViewer(1);
+  drawWorldViewer();
+}
+
+function setTool(t) {
+  APP.tool = t;
+  ['select', 'point', 'edge', 'corr', 'del'].forEach(id => $('t-' + id).classList.toggle('active', id === t));
+}
+
+async function runSolve(mode) {
+  setStatus(`Running ${mode} solve...`);
+  const r = await fetch('/api/solve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode, qualify_ids: $('opt-qualify').checked }),
+  });
+  const data = await r.json();
+  if (!r.ok) { setStatus('Solve error: ' + (data.error || r.status), true); return; }
+  APP.project = data;
+  if (!APP.selectedCam && data.solve?.cameras) APP.selectedCam = Object.keys(data.solve.cameras)[0] || null;
+  for (const v of APP.viewers) { if (v.photo) await loadReproj(v.photo); }
+  fitWorldTargetToScene();
+  renderAllUI();
+  setStatus(`Solve (${data.solve?.mode}) complete.`);
+}
+
+// ---------- Wiring controls ----------
+$('t-select').onclick = () => setTool('select');
+$('t-point').onclick = () => setTool('point');
+$('t-edge').onclick = () => setTool('edge');
+$('t-corr').onclick = () => setTool('corr');
+$('t-del').onclick = () => setTool('del');
+$('t-nv').onclick = async () => {
+  const v = APP.viewers[APP.activeViewer];
+  if (!v.photo || !APP.activeFeature) return;
+  const m = getMarksObj(v.photo, APP.activeSet);
+  const meta = currentFeatureMeta(APP.activeFeature);
+  if (isEdgeFeature(APP.activeFeature)) m.edges[APP.activeFeature] = { group: meta[1], visible: false };
+  else m.points[APP.activeFeature] = { group: meta[1], visible: false };
+  advancePendingFeature();
+  await saveMarks(v.photo, APP.activeSet);
+  renderFeatureList(); drawImageViewer(APP.activeViewer);
+};
+$('t-reproj').onclick = () => {
+  APP.showReproj = !APP.showReproj;
+  $('t-reproj').classList.toggle('active', APP.showReproj);
+  drawImageViewer(0); if (APP.dualView) drawImageViewer(1);
+};
+$('t-wire').onclick = () => {
+  APP.wireMode = !APP.wireMode;
+  $('t-wire').classList.toggle('active', APP.wireMode);
+  drawWorldViewer();
+};
+$('t-dual').onclick = () => {
+  APP.dualView = !APP.dualView;
+  $('t-dual').classList.toggle('active', APP.dualView);
+  $('v2-win').classList.toggle('hidden', !APP.dualView);
+  APP.viewers.forEach(v => v.cam.fit = false);
+  drawImageViewer(0); if (APP.dualView) drawImageViewer(1);
+};
+$('t-camview').onclick = $('w-look').onclick = () => {
+  if (!APP.selectedCam) return;
+  APP.world.lookCam = (APP.world.lookCam === APP.selectedCam) ? null : APP.selectedCam;
+  $('t-camview').classList.toggle('active', !!APP.world.lookCam);
+  drawWorldViewer();
+};
+$('w-reset').onclick = () => { APP.world.lookCam = null; $('t-camview').classList.remove('active'); fitWorldTargetToScene(); drawWorldViewer(); };
+$('v1-fit').onclick = () => { fitViewerCamera(0); drawImageViewer(0); };
+$('v2-fit').onclick = () => { fitViewerCamera(1); drawImageViewer(1); };
+$('v1-photo').onchange = e => openPhotoInViewer(0, e.target.value);
+$('v2-photo').onchange = e => openPhotoInViewer(1, e.target.value);
+$('set-sel').onchange = async e => {
+  APP.activeSet = e.target.value;
+  APP.activeFeature = ((APP.project?.feature_sets || {})[APP.activeSet] || [[]])[0]?.[0] || null;
+  for (const v of APP.viewers) { if (v.photo) await loadMarks(v.photo, APP.activeSet); }
+  renderAllUI();
+};
+$('b-undo').onclick = async () => {
+  const prev = APP.undoStack.pop();
+  if (!prev) return;
+  APP.marksCache[marksKey(prev.photo, prev.fset)] = JSON.parse(prev.snapshot);
+  await saveMarks(prev.photo, prev.fset);
+  renderFeatureList(); drawImageViewer(0); if (APP.dualView) drawImageViewer(1);
+};
+$('b-init').onclick = () => runSolve('facade_init');
+$('b-solve-model').onclick = () => runSolve('model');
+$('b-solve-points').onclick = () => runSolve('point');
+
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + btn.dataset.tab));
+  };
+});
+
+$('local-file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const stem = f.name.replace(/\.[^.]+$/, '');
+  const im = new Image();
+  im.onload = async () => {
+    APP.images[stem] = im;
+    const off = document.createElement('canvas');
+    off.width = im.width; off.height = im.height;
+    const ctx = off.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(im, 0, 0);
+    APP.samplers[stem] = { canvas: off, ctx };
+    if (!APP.project.photos.some(p => p.id === stem)) {
+      APP.project.photos.unshift({ id: stem, has_image: true, sets: [], posed: false });
+    }
+    await openPhotoInViewer(APP.activeViewer, stem);
+  };
+  im.src = URL.createObjectURL(f);
+};
+
+window.addEventListener('keydown', e => {
+  if (['INPUT', 'SELECT'].includes(e.target.tagName)) return;
+  const k = e.key.toLowerCase();
+  if (k === 'v') setTool('select');
+  else if (k === 'p') setTool('point');
+  else if (k === 'e') setTool('edge');
+  else if (k === 'c') setTool('corr');
+  else if (k === 'x') setTool('del');
+  else if (k === 'n') $('t-nv').click();
+  else if (k === 'r') $('t-reproj').click();
+  else if (k === 'w') $('t-wire').click();
+  else if (k === 'd') $('t-dual').click();
+  else if (k === 'l') $('t-camview').click();
+});
+
+window.addEventListener('resize', () => {
+  APP.viewers.forEach(v => v.cam.fit = false);
+  drawImageViewer(0); if (APP.dualView) drawImageViewer(1); drawWorldViewer();
+});
+
+setupImageViewerEvents(0);
+setupImageViewerEvents(1);
+setupWorldViewerEvents();
+fetchProject().catch(err => setStatus('Init failed: ' + err, true));
+</script>
+</body>
+</html>

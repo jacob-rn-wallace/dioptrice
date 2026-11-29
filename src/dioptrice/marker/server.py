@@ -49,13 +49,50 @@ def resolve_output_dir(
     return p if p.is_absolute() else (root / p).resolve()
 
 
-def _marks_filename(set_name: str, raw_name: str) -> str | None:
+def marks_filename(set_name: str, raw_name: str) -> str | None:
+    """Return a sanitized ``<set>-marks-<photo>.json`` filename, or ``None`` if invalid."""
     prefix = f"{set_name}-marks-"
     base = Path(unquote(raw_name)).name
     if not base.startswith(prefix):
         stem = re.sub(r"\.[^.]+$", "", base)
         base = f"{prefix}{stem}.json"
     return base if _SAFE_PHOTO_RE.match(base) else None
+
+
+_marks_filename = marks_filename
+
+
+def write_mark_json(
+    project_root: Path,
+    out_dir: Path,
+    set_name: str,
+    raw_name: str,
+    data: Mapping[str, Any],
+) -> str:
+    """Validate and atomically write mark payload JSON, returning relative saved path."""
+    fname = marks_filename(set_name, raw_name)
+    if (
+        not fname
+        or not isinstance(data, Mapping)
+        or str(data.get("tool", "")).split(" ")[0]
+        not in ("dioptrice_marker", "feature_marker")
+    ):
+        raise ValueError("invalid mark payload")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / fname
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_dir), prefix=f".{fname}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1)
+            fh.write("\n")
+        os.replace(tmp_name, target)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return os.path.relpath(target, project_root)
 
 
 def _render_html(config: MarkerConfig) -> bytes:
@@ -147,30 +184,17 @@ def create_marker_server(
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                fname = _marks_filename(config.set_name, str(payload.get("file", "")))
-                data = payload.get("data")
-                if (
-                    not fname
-                    or not isinstance(data, Mapping)
-                    or str(data.get("tool", "")).split(" ")[0]
-                    not in ("dioptrice_marker", "feature_marker")
-                ):
+                try:
+                    rel = write_mark_json(
+                        config.project_root,
+                        config.out_dir,
+                        config.set_name,
+                        str(payload.get("file", "")),
+                        payload.get("data"),
+                    )
+                except ValueError:
                     self._send(400, b'{"error":"invalid mark payload"}')
                     return
-                target = config.out_dir / fname
-                fd, tmp_name = tempfile.mkstemp(
-                    dir=str(config.out_dir), prefix=f".{fname}.", suffix=".tmp"
-                )
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        json.dump(data, fh, indent=1)
-                        fh.write("\n")
-                    os.replace(tmp_name, target)
-                except BaseException:
-                    if os.path.exists(tmp_name):
-                        os.unlink(tmp_name)
-                    raise
-                rel = os.path.relpath(target, config.project_root)
                 self._send(200, json.dumps({"saved": rel}).encode("utf-8"))
             except Exception as exc:
                 self._send(500, json.dumps({"error": str(exc)}).encode("utf-8"))

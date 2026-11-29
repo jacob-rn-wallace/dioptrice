@@ -15,6 +15,7 @@ import numpy as np
 
 from dioptrice import bundle, checks, coverage, dedupe, marks, model, refobj
 from dioptrice.marker import serve_marker
+from dioptrice.ui.server import discover_images, serve_workbench
 
 
 def _mark_attr(mf: marks.MarkFile, key: str) -> str | None:
@@ -150,19 +151,7 @@ def _find_images(
     allowed_stems: set[str] | None = None,
     skip_dirs: tuple[str, ...] = ("coverage-thumbs", "thumbs", "work", "renders"),
 ) -> dict[str, Path]:
-    exts = {".jpg", ".jpeg", ".png"}
-    out: dict[str, Path] = {}
-    skip_set = set(skip_dirs)
-    for p in sorted(image_dir.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in exts:
-            continue
-        rel_dirs = p.relative_to(image_dir).parts[:-1]
-        if any(part.startswith(".") or part in skip_set for part in rel_dirs):
-            continue
-        if allowed_stems is not None and p.stem not in allowed_stems:
-            continue
-        out.setdefault(p.stem, p)
-    return out
+    return discover_images(image_dir, allowed_stems=allowed_stems, skip_dirs=skip_dirs)
 
 
 def _load_checks_json(path: Path) -> list[checks.CheckSpec]:
@@ -399,6 +388,29 @@ def _cmd_fit_model(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    chk_specs = _load_checks_json(Path(args.checks)) if args.checks else []
+    skip: list[str] = []
+    if args.dupes:
+        raw = json.loads(Path(args.dupes).read_text(encoding="utf-8"))
+        skip = [c["photo"] for g in raw for c in g.get("copies", [])]
+    serve_workbench(
+        project_root=args.project_root,
+        image_dir=args.images,
+        marks_paths=args.marks,
+        model_path=args.model,
+        ref_path=args.ref,
+        check_specs=chk_specs,
+        skip_photos=skip,
+        bundle_path=args.bundle,
+        solve_out=args.out,
+        set_name=args.set_name,
+        port=args.port,
+        open_browser=not args.no_browser,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dioptrice", description="Model-based photogrammetry")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -459,6 +471,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_fit.add_argument("spec")
     p_fit.add_argument("--bundle", required=True)
     p_fit.set_defaults(func=_cmd_fit_model)
+
+    p_ui = sub.add_parser("ui", help="Run the interactive Facade-style multi-pane workbench")
+    p_ui.add_argument("--project-root", default=".")
+    p_ui.add_argument("--images", default=None)
+    p_ui.add_argument("--marks", action="append", default=[])
+    p_ui.add_argument("--model", default=None)
+    p_ui.add_argument("--ref", default=None)
+    p_ui.add_argument("--checks", default=None)
+    p_ui.add_argument("--dupes", default=None)
+    p_ui.add_argument("--bundle", default=None)
+    p_ui.add_argument("--set-name", default=None)
+    p_ui.add_argument("--out", default=None)
+    p_ui.add_argument("--port", type=int, default=8770)
+    p_ui.add_argument("--no-browser", action="store_true")
+    p_ui.set_defaults(func=_cmd_ui)
 
     return parser
 
