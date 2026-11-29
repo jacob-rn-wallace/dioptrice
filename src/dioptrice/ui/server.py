@@ -328,7 +328,22 @@ class _WorkbenchState:
         out: dict[str, list[Any]] = {}
         if self.config.spec is not None:
             mset = model.generate_marker_set(self.config.spec)
-            out[self.config.default_set] = list(mset["features"])
+            entries = list(mset["features"])
+            seen_ids = {f[0] for f in entries}
+            ed_3d = model.model_edges(self.config.spec, self.config.spec.initial_dims())
+            for ins in self.config.spec.instances:
+                for idx, ((pn, ek), _) in enumerate(sorted(ed_3d.items())):
+                    eid = model.feature_id(ins, pn, ek)
+                    if eid not in seen_ids:
+                        entries.append(
+                            [
+                                eid,
+                                f"{ins}:{pn} edges",
+                                model.feature_label(self.config.spec, ins, pn, ek),
+                                [20.0 + (idx % 6) * 40.0, 25.0 + (idx // 6) * 20.0],
+                            ]
+                        )
+            out[self.config.default_set] = entries
         if self.config.reference is not None:
             active = self.config.reference.active_features()
             if active:

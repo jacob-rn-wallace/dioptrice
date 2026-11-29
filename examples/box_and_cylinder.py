@@ -20,56 +20,57 @@ import numpy as np
 from dioptrice import bundle, checks, coverage, marks, model, refobj
 
 
+EXAMPLE_SPEC_DICT: dict[str, object] = {
+    "name": "box_cylinder",
+    "dims": {
+        "base_w": None,
+        "base_d": None,
+        "base_h": None,
+        "cyl_d": None,
+        "cyl_h": None,
+    },
+    "guess": {
+        "base_w": 200.0,
+        "base_d": 150.0,
+        "base_h": 80.0,
+        "cyl_d": 85.0,
+        "cyl_h": 140.0,
+    },
+    "primitives": {
+        "base": {"type": "box", "size": ["base_w", "base_d", "base_h"]},
+        "column": {
+            "type": "cylinder",
+            "size": ["cyl_d", "cyl_h"],
+            "attach": {
+                "to": "base",
+                "parent_face": "f+z",
+                "self_face": "f-z",
+                "twist_deg": 0.0,
+            },
+        },
+    },
+    "instances": ["ASSY"],
+    "features": [
+        ["base", "c---"],
+        ["base", "c+--"],
+        ["base", "c-+-"],
+        ["base", "c++-"],
+        ["base", "c--+"],
+        ["base", "c+-+"],
+        ["base", "c-++"],
+        ["base", "c+++"],
+        ["column", "r-x+z"],
+        ["column", "r+x+z"],
+        ["column", "r-y+z"],
+        ["column", "r+y+z"],
+        ["column", "f+z"],
+    ],
+}
+
+
 def build_example_spec() -> model.ModelSpec:
     """Return the parametric specification of the box-and-cylinder assembly."""
-    return model.load_model_spec(
-        {
-            "name": "box_cylinder",
-            "dims": {
-                "base_w": None,
-                "base_d": None,
-                "base_h": None,
-                "cyl_d": None,
-                "cyl_h": None,
-            },
-            "guess": {
-                "base_w": 200.0,
-                "base_d": 150.0,
-                "base_h": 80.0,
-                "cyl_d": 85.0,
-                "cyl_h": 140.0,
-            },
-            "primitives": {
-                "base": {"type": "box", "size": ["base_w", "base_d", "base_h"]},
-                "column": {
-                    "type": "cylinder",
-                    "size": ["cyl_d", "cyl_h"],
-                    "attach": {
-                        "to": "base",
-                        "parent_face": "f+z",
-                        "self_face": "f-z",
-                        "twist_deg": 0.0,
-                    },
-                },
-            },
-            "instances": ["ASSY"],
-            "features": [
-                ["base", "c---"],
-                ["base", "c+--"],
-                ["base", "c-+-"],
-                ["base", "c++-"],
-                ["base", "c--+"],
-                ["base", "c+-+"],
-                ["base", "c-++"],
-                ["base", "c+++"],
-                ["column", "r-x+z"],
-                ["column", "r+x+z"],
-                ["column", "r-y+z"],
-                ["column", "r+y+z"],
-                ["column", "f+z"],
-            ],
-        }
-    )
+    return model.load_model_spec(EXAMPLE_SPEC_DICT)
 
 
 def run_example(seed: int = 2026, noise_px: float = 0.8) -> dict[str, object]:

@@ -212,3 +212,48 @@ def test_cli_ui_subcommand_parses():
     assert args.command == "ui"
     assert args.port == 8779
     assert args.no_browser is True
+
+
+def test_demo_ui_prepare_and_solve():
+    sys.path.insert(0, str(ROOT / "examples"))
+    import demo_ui
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        d = Path(tmpdir) / "demo"
+        paths = demo_ui.prepare_demo_project(d, image_size=(800, 600))
+        assert (paths["photos_dir"] / "shot_00.png").is_file()
+        assert paths["model_path"].is_file()
+        assert paths["ref_path"].is_file()
+        assert paths["checks_path"].is_file()
+
+        chk_specs = cli._load_checks_json(paths["checks_path"])
+        srv, _ = create_workbench_server(
+            project_root=paths["project_root"],
+            image_dir=paths["photos_dir"],
+            marks_paths=[paths["marks_dir"]],
+            model_path=paths["model_path"],
+            ref_path=paths["ref_path"],
+            check_specs=chk_specs,
+            port=0,
+        )
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            proj = _get_json(base + "/api/project")
+            assert len(proj["photos"]) == 8
+            fids = {f[0] for f in proj["feature_sets"]["box_cylinder"]}
+            assert model.feature_id("ASSY", "base", "c---") in fids
+            assert model.feature_id("ASSY", "base", "ex_--") in fids
+
+            solved_m = _post_json(base + "/api/solve", {"mode": "model"})
+            assert solved_m["solve"]["edge_rms_px2000"] < 2.0
+
+            solved_p = _post_json(base + "/api/solve", {"mode": "point"})
+            assert solved_p["solve"]["overall_rms_px2000"] < 2.0
+            assert all(c["passed"] is True for c in solved_p["solve"]["checks"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
