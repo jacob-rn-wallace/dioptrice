@@ -1005,7 +1005,8 @@ def facade_initial_estimate(
 
     # Step 2 (eq. 5.9): refine all camera translations and non-scale model dims jointly
     free = spec.free_symbols()
-    scale_free = free[1:] if len(free) > 1 else []
+    has_constant_dim = len(free) < len(spec.dims)
+    scale_free = free if has_constant_dim else (free[1:] if len(free) > 1 else [])
     nC = len(posed)
 
     def unpack_step2(vec: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, float]]:
@@ -1275,6 +1276,8 @@ def solve_model_bundle(
             return np.asarray(out + pri, dtype=float)
 
         nx = nD + 6 * nI + 9 * nfc
+        if nx == 0:
+            continue
         n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms))
         nr = n_obs_rows + 3 * nC
         S = lil_matrix((nr, nx), dtype=int)

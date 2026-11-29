@@ -20,6 +20,8 @@ import json
 import math
 import os
 from pathlib import Path
+import re
+import tempfile
 import threading
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, urlparse
@@ -33,11 +35,12 @@ from dioptrice.bundle import BundleError, BundleOptions
 from dioptrice.checks import CheckSpec
 from dioptrice.marker.server import marks_filename, resolve_output_dir, write_mark_json
 from dioptrice.marks import MarkError, MarkFile
-from dioptrice.model import ModelSpec
+from dioptrice.model import ModelError, ModelSpec
 from dioptrice.refobj import ReferenceObject
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 _SKIP_IMAGE_DIRS = frozenset({"coverage-thumbs", "thumbs", "work", "renders"})
+_SAFE_BLOCK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 
 
 @dataclass
@@ -50,6 +53,7 @@ class WorkbenchConfig:
     image_paths: dict[str, Path] = field(default_factory=dict)
     marks_dirs: dict[str, Path] = field(default_factory=dict)
     spec: ModelSpec | None = None
+    model_path: Path | None = None
     reference: ReferenceObject | None = None
     check_specs: list[CheckSpec] = field(default_factory=list)
     skip_photos: set[str] = field(default_factory=set)
@@ -261,15 +265,28 @@ def _serialize_model_geometry(
                 }
             )
 
+    symbol_refs: dict[str, int] = {sym: 0 for sym in spec.dims}
+    children: dict[str, list[str]] = {pn: [] for pn in spec.primitives}
+    for pn, p in spec.primitives.items():
+        if p.attach is not None and p.attach.to in children:
+            children[p.attach.to].append(pn)
+        for s in (p.size[:2] if p.kind == "cylinder" else p.size):
+            if isinstance(s, str) and s in symbol_refs:
+                symbol_refs[s] += 1
+
     return {
         "name": spec.name,
         "dims": {k: float(v) for k, v in dims.items()},
+        "spec_dims": {k: (float(v) if v is not None else None) for k, v in spec.dims.items()},
+        "guess": {k: float(v) for k, v in spec.guess.items()},
+        "symbol_refs": symbol_refs,
         "free_symbols": spec.free_symbols(),
         "instances": list(spec.instances),
         "primitives": {
             pn: {
                 "type": p.kind,
                 "size": list(p.size),
+                "children": children[pn],
                 "attach": (
                     {
                         "to": p.attach.to,
@@ -287,6 +304,47 @@ def _serialize_model_geometry(
         "edges": edges_out,
         "points": points_out,
     }
+
+
+def _spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
+    prims_out: dict[str, Any] = {}
+    for pn, p in spec.primitives.items():
+        entry: dict[str, Any] = {
+            "type": p.kind,
+            "size": [p.size[0], p.size[2]] if p.kind == "cylinder" else list(p.size),
+        }
+        if p.words:
+            entry["words"] = {ax: list(pair) for ax, pair in p.words.items()}
+        if p.attach is not None:
+            entry["attach"] = {
+                "to": p.attach.to,
+                "parent_face": p.attach.parent_face,
+                "self_face": p.attach.self_face,
+                "twist_deg": p.attach.twist_deg,
+            }
+        prims_out[pn] = entry
+    return {
+        "name": spec.name,
+        "dims": {k: (float(v) if v is not None else None) for k, v in spec.dims.items()},
+        "guess": {k: float(v) for k, v in spec.guess.items()},
+        "primitives": prims_out,
+        "instances": list(spec.instances),
+        "features": [[pn, ft] for pn, ft in spec.features],
+    }
+
+
+def _write_json_atomic(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def _camera_dict(cr: bundle.CameraResult) -> dict[str, Any]:
@@ -713,11 +771,223 @@ class _WorkbenchState:
 
             self.latest_solve = payload
             if self.config.solve_out is not None:
-                self.config.solve_out.parent.mkdir(parents=True, exist_ok=True)
-                self.config.solve_out.write_text(
-                    json.dumps(payload, indent=1) + "\n", encoding="utf-8"
-                )
+                _write_json_atomic(self.config.solve_out, payload)
         return self.project_payload()
+
+    def _persist_spec(self, spec: ModelSpec) -> None:
+        self.config.spec = spec
+        if self.config.model_path is None:
+            self.config.model_path = self.config.project_root / "model.json"
+        _write_json_atomic(self.config.model_path, _spec_to_dict(spec))
+
+    def add_block(
+        self,
+        *,
+        name: str,
+        kind: str = "box",
+        parent: str | None = None,
+        parent_face: str = "f+z",
+        self_face: str = "f-z",
+        twist_deg: float = 0.0,
+    ) -> dict[str, Any]:
+        with self.lock:
+            clean = name.strip()
+            if not _SAFE_BLOCK_RE.match(clean):
+                raise ValueError("Block name must start with a letter and use [A-Za-z0-9_-]")
+            if kind not in ("box", "cylinder"):
+                raise ValueError(f"Unsupported block kind {kind!r}")
+
+            if self.config.spec is None:
+                data: dict[str, Any] = {
+                    "name": self.config.default_set or "model",
+                    "dims": {},
+                    "guess": {},
+                    "primitives": {},
+                    "instances": ["OBJ"],
+                    "features": [],
+                }
+            else:
+                data = _spec_to_dict(self.config.spec)
+
+            if clean in data["primitives"]:
+                raise ValueError(f"Block {clean!r} already exists")
+
+            def _fresh_sym(suffix: str, default_val: float) -> str:
+                sym = f"{clean}_{suffix}"
+                idx = 1
+                while sym in data["dims"]:
+                    sym = f"{clean}_{suffix}_{idx}"
+                    idx += 1
+                data["dims"][sym] = None
+                data["guess"][sym] = default_val
+                return sym
+
+            is_root = len(data["primitives"]) == 0
+            if kind == "box":
+                size_syms = [
+                    _fresh_sym("w", 160.0 if is_root else 90.0),
+                    _fresh_sym("d", 120.0 if is_root else 90.0),
+                    _fresh_sym("h", 90.0 if is_root else 70.0),
+                ]
+                block_feats = [[clean, c] for c in ("c---", "c+--", "c-+-", "c++-", "c--+", "c+-+", "c-++", "c+++")]
+            else:
+                size_syms = [
+                    _fresh_sym("d", 80.0 if is_root else 60.0),
+                    _fresh_sym("h", 120.0 if is_root else 90.0),
+                ]
+                block_feats = [[clean, c] for c in ("r-x+z", "r+x+z", "r-y+z", "r+y+z", "f+z")]
+
+            prim_entry: dict[str, Any] = {"type": kind, "size": size_syms}
+            if not is_root:
+                target_parent = parent or next(iter(data["primitives"]))
+                if target_parent not in data["primitives"]:
+                    raise ValueError(f"Parent block {target_parent!r} does not exist")
+                prim_entry["attach"] = {
+                    "to": target_parent,
+                    "parent_face": parent_face,
+                    "self_face": self_face,
+                    "twist_deg": float(twist_deg),
+                }
+
+            data["primitives"][clean] = prim_entry
+            data["features"].extend(block_feats)
+            new_spec = model.parse_model_spec(data)
+            self._persist_spec(new_spec)
+            self.latest_solve = None
+        return self.project_payload()
+
+    def delete_block(self, name: str) -> dict[str, Any]:
+        with self.lock:
+            if self.config.spec is None:
+                raise ValueError("No model is loaded")
+            data = _spec_to_dict(self.config.spec)
+            prims = data["primitives"]
+            if name not in prims:
+                raise ValueError(f"Unknown block {name!r}")
+            if len(prims) <= 1:
+                raise ValueError("Cannot delete the sole root block")
+            removed = prims.pop(name)
+            removed_attach = removed.get("attach")
+            for p in prims.values():
+                att = p.get("attach")
+                if att and att.get("to") == name:
+                    if removed_attach is not None:
+                        att["to"] = removed_attach["to"]
+                    else:
+                        del p["attach"]
+            data["features"] = [f for f in data["features"] if f[0] != name]
+            referenced = {
+                s
+                for p in prims.values()
+                for s in p["size"]
+                if isinstance(s, str)
+            }
+            data["dims"] = {k: v for k, v in data["dims"].items() if k in referenced}
+            data["guess"] = {k: v for k, v in data["guess"].items() if k in referenced}
+            new_spec = model.parse_model_spec(data)
+            self._persist_spec(new_spec)
+            self.latest_solve = None
+        return self.project_payload()
+
+    def update_block(
+        self,
+        *,
+        name: str,
+        attach: Mapping[str, Any] | None = None,
+        slot_updates: Sequence[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        with self.lock:
+            if self.config.spec is None:
+                raise ValueError("No model is loaded")
+            data = _spec_to_dict(self.config.spec)
+            prims = data["primitives"]
+            if name not in prims:
+                raise ValueError(f"Unknown block {name!r}")
+            prim = prims[name]
+
+            if attach is not None and prim.get("attach") is not None:
+                prim["attach"] = {
+                    "to": str(attach.get("to", prim["attach"]["to"])),
+                    "parent_face": str(attach.get("parent_face", prim["attach"]["parent_face"])),
+                    "self_face": str(attach.get("self_face", prim["attach"]["self_face"])),
+                    "twist_deg": float(attach.get("twist_deg", prim["attach"].get("twist_deg", 0.0))),
+                }
+
+            for upd in slot_updates:
+                idx = upd.get("slot_index")
+                if idx is not None:
+                    slot_i = int(idx)
+                    if slot_i < 0 or slot_i >= len(prim["size"]):
+                        raise ValueError(f"Invalid size slot index {slot_i}")
+                    old_sym = str(prim["size"][slot_i])
+                    new_sym = str(upd.get("symbol", old_sym)).strip() or old_sym
+                    if not _SAFE_BLOCK_RE.match(new_sym):
+                        raise ValueError(f"Invalid symbol name {new_sym!r}")
+                    if new_sym != old_sym:
+                        prim["size"][slot_i] = new_sym
+                        if new_sym not in data["dims"]:
+                            data["dims"][new_sym] = data["dims"].get(old_sym)
+                            data["guess"][new_sym] = float(data["guess"].get(old_sym, 100.0))
+                    sym = new_sym
+                else:
+                    sym = str(upd.get("symbol", "")).strip()
+                    if sym not in data["dims"]:
+                        raise ValueError(f"Unknown symbol {sym!r}")
+
+                if "value" in upd and upd["value"] is not None:
+                    val = float(upd["value"])
+                    if val <= 0.0:
+                        raise ValueError("Dimension value must be positive")
+                    data["guess"][sym] = val
+                    if data["dims"].get(sym) is not None:
+                        data["dims"][sym] = val
+                if "locked" in upd:
+                    if bool(upd["locked"]):
+                        data["dims"][sym] = float(data["guess"][sym])
+                    else:
+                        data["dims"][sym] = None
+
+            referenced = {
+                s for p in prims.values() for s in p["size"] if isinstance(s, str)
+            }
+            data["dims"] = {k: v for k, v in data["dims"].items() if k in referenced}
+            data["guess"] = {k: v for k, v in data["guess"].items() if k in referenced}
+
+            new_spec = model.parse_model_spec(data)
+            self._persist_spec(new_spec)
+            self.latest_solve = None
+        return self.project_payload()
+
+    def link_mark(
+        self,
+        *,
+        photo: str,
+        set_name: str,
+        from_id: str,
+        to_id: str,
+    ) -> dict[str, Any]:
+        with self.lock:
+            mdir = self.config.marks_dirs.get(set_name)
+            fname = marks_filename(set_name, photo)
+            if mdir is None or not fname:
+                raise ValueError("Invalid photo or feature set")
+            target = mdir / fname
+            if not target.is_file():
+                raise ValueError(f"No saved mark file for photo {photo!r} in set {set_name!r}")
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            raw.setdefault("tool", "dioptrice_marker v1")
+            moved = False
+            for sec in ("edges", "points"):
+                mapping = raw.get(sec)
+                if isinstance(mapping, dict) and from_id in mapping:
+                    entry = mapping.pop(from_id)
+                    mapping[to_id] = entry
+                    moved = True
+                    break
+            if not moved:
+                raise ValueError(f"Feature {from_id!r} not found in marks for {photo!r}")
+            write_mark_json(self.config.project_root, mdir, set_name, photo, raw)
+        return {"linked": [from_id, to_id], "project": self.project_payload()}
 
 
 def _render_workbench_html(config: WorkbenchConfig) -> bytes:
@@ -771,6 +1041,7 @@ def create_workbench_server(
         reference=ref,
         check_specs=specs,
         skip_photos=set(skip_photos),
+        model_path=Path(model_path).resolve() if model_path is not None else None,
         solve_out=Path(solve_out).resolve() if solve_out is not None else None,
     )
     state = _WorkbenchState(config, initial_solve=initial_solve)
@@ -870,6 +1141,58 @@ def create_workbench_server(
                     self._send_json(500, {"error": str(exc)})
                     return
                 self._send_json(200, updated)
+                return
+
+            if parsed.path == "/api/model/add_block":
+                try:
+                    updated = state.add_block(
+                        name=str(body.get("name", "")),
+                        kind=str(body.get("kind", "box")),
+                        parent=body.get("parent"),
+                        parent_face=str(body.get("parent_face", "f+z")),
+                        self_face=str(body.get("self_face", "f-z")),
+                        twist_deg=float(body.get("twist_deg", 0.0)),
+                    )
+                except (ValueError, ModelError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, updated)
+                return
+
+            if parsed.path == "/api/model/delete_block":
+                try:
+                    updated = state.delete_block(str(body.get("name", "")))
+                except (ValueError, ModelError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, updated)
+                return
+
+            if parsed.path == "/api/model/update":
+                try:
+                    updated = state.update_block(
+                        name=str(body.get("name", "")),
+                        attach=body.get("attach"),
+                        slot_updates=body.get("slot_updates") or (),
+                    )
+                except (ValueError, ModelError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, updated)
+                return
+
+            if parsed.path == "/api/marks/link":
+                try:
+                    res = state.link_mark(
+                        photo=str(body.get("photo", "")),
+                        set_name=str(body.get("set") or state.config.default_set),
+                        from_id=str(body.get("from_id", "")),
+                        to_id=str(body.get("to_id", "")),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, res)
                 return
 
             self._send_json(404, {"error": "not found"})

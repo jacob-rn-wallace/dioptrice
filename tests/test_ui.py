@@ -320,3 +320,98 @@ def test_demo_ui_photos_only_and_freeform_marks():
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+
+def test_block_builder_equate_lock_and_link_correspondence():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        proj_root = Path(tmpdir) / "proj"
+        photos_dir = proj_root / "photos"
+        photos_dir.mkdir(parents=True)
+        cv2.imwrite(str(photos_dir / "shot_a.png"), np.zeros((480, 640, 3), dtype=np.uint8))
+
+        srv, _ = create_workbench_server(
+            project_root=proj_root,
+            image_dir=photos_dir,
+            port=0,
+        )
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            # 1. Add root box, child box, and grandchild cylinder directly from UI API
+            p1 = _post_json(base + "/api/model/add_block", {"name": "main", "kind": "box"})
+            assert "main" in p1["model"]["primitives"]
+            assert (proj_root / "model.json").is_file()
+
+            p2 = _post_json(
+                base + "/api/model/add_block",
+                {"name": "porch", "kind": "box", "parent": "main"},
+            )
+            assert p2["model"]["primitives"]["porch"]["attach"]["to"] == "main"
+
+            p3 = _post_json(
+                base + "/api/model/add_block",
+                {"name": "post", "kind": "cylinder", "parent": "porch"},
+            )
+            assert p3["model"]["primitives"]["post"]["attach"]["to"] == "porch"
+
+            # 2. Equate porch depth (slot 1) -> main_w and lock main_w as constant 185.0 mm
+            p_upd = _post_json(
+                base + "/api/model/update",
+                {
+                    "name": "porch",
+                    "slot_updates": [
+                        {"slot_index": 1, "symbol": "main_w", "value": 185.0, "locked": True}
+                    ],
+                },
+            )
+            assert p_upd["model"]["symbol_refs"]["main_w"] == 2
+            assert p_upd["model"]["spec_dims"]["main_w"] == 185.0
+            assert "porch_d" not in p_upd["model"]["spec_dims"]
+
+            # 3. Delete middle block 'porch' -> child 'post' must re-parent to 'main'
+            p_del = _post_json(base + "/api/model/delete_block", {"name": "porch"})
+            assert "porch" not in p_del["model"]["primitives"]
+            assert p_del["model"]["primitives"]["post"]["attach"]["to"] == "main"
+
+            # 4. Save an uncorresponded edge mark E1 and link it to model edge OBJ_MAIN_ex_mm
+            _post_json(
+                base + "/api/marks",
+                {
+                    "photo": "shot_a",
+                    "set": "default",
+                    "data": {
+                        "tool": "dioptrice_marker v1",
+                        "set": "default",
+                        "photo": "shot_a",
+                        "width": 640,
+                        "height": 480,
+                        "points": {},
+                        "edges": {
+                            "E1": {
+                                "group": "default",
+                                "visible": True,
+                                "points": [{"x": 100.0, "y": 100.0}, {"x": 200.0, "y": 100.0}],
+                            }
+                        },
+                    },
+                },
+            )
+            linked = _post_json(
+                base + "/api/marks/link",
+                {
+                    "photo": "shot_a",
+                    "set": "default",
+                    "from_id": "E1",
+                    "to_id": "OBJ_MAIN_ex_mm",
+                },
+            )
+            assert linked["linked"] == ["E1", "OBJ_MAIN_ex_mm"]
+            reloaded = _get_json(base + "/api/marks?photo=shot_a&set=default")
+            assert "OBJ_MAIN_ex_mm" in reloaded["edges"]
+            assert "E1" not in reloaded["edges"]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)

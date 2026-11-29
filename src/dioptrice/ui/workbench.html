@@ -328,6 +328,7 @@
         <span>Features &amp; Block Inspector</span>
         <div class="tabs">
           <button class="tab-btn active" data-tab="feats">Features</button>
+          <button class="tab-btn" data-tab="block">Block</button>
           <button class="tab-btn" data-tab="dims">Dims</button>
           <button class="tab-btn" data-tab="checks">Checks</button>
         </div>
@@ -344,6 +345,7 @@
         </div>
         <div id="feat-list" class="scroll"></div>
       </div>
+      <div id="tab-block" class="tab-pane scroll"></div>
       <div id="tab-dims" class="tab-pane scroll"></div>
       <div id="tab-checks" class="tab-pane scroll"></div>
     </div>
@@ -393,6 +395,7 @@ const APP = {
   dualView: false,
   selectedCam: null,
   selectedEdge: null,
+  selectedBlock: null,
   marksCache: {}, // key `${photo}|${set}` -> {points, edges, states, width, height}
   reprojCache: {}, // photo -> {edges, points}
   images: {}, // photo -> Image
@@ -488,6 +491,10 @@ async function fetchProject() {
   }
   const fList = (APP.project.feature_sets || {})[APP.activeSet] || [];
   if (!APP.activeFeature && fList.length) APP.activeFeature = fList[0][0];
+  const primNames = Object.keys(APP.project.model?.primitives || {});
+  if (!APP.selectedBlock || !primNames.includes(APP.selectedBlock)) {
+    APP.selectedBlock = primNames[0] || null;
+  }
 
   // Auto-open first photo(s) on initial boot
   const photos = APP.project.photos || [];
@@ -646,15 +653,19 @@ function drawImageViewer(vIdx) {
   }
 
   // Placed marks overlay (shadowed crisp crosshairs/segments)
+  const modEdgeSet = new Set((APP.project?.model?.edges || []).map(e => e.id));
+  const modPtSet = new Set((APP.project?.model?.points || []).map(p => p.id));
+  const refPtSet = new Set(Object.keys(APP.project?.reference?.points || {}));
   const m = getMarksObj(v.photo, APP.activeSet);
   g.save();
   for (const [fid, ent] of Object.entries(m.points || {})) {
     if (!ent || ent.visible !== true) continue;
     const [sx, sy] = toScreen(ent.x, ent.y);
     const active = fid === APP.activeFeature || (v.hover && v.hover.fid === fid);
+    const linked = modPtSet.has(fid) || refPtSet.has(fid);
     g.strokeStyle = '#000'; g.lineWidth = 3;
     g.beginPath(); g.moveTo(sx - 8, sy); g.lineTo(sx + 8, sy); g.moveTo(sx, sy - 8); g.lineTo(sx, sy + 8); g.stroke();
-    g.strokeStyle = active ? '#ffea00' : '#ff55cc'; g.lineWidth = 1.5;
+    g.strokeStyle = active ? '#ffea00' : (linked ? '#38e89e' : '#ff55cc'); g.lineWidth = 1.5;
     g.beginPath(); g.moveTo(sx - 8, sy); g.lineTo(sx + 8, sy); g.moveTo(sx, sy - 8); g.lineTo(sx, sy + 8); g.stroke();
     g.fillStyle = active ? '#ffea00' : '#fff';
     g.font = '11px sans-serif';
@@ -663,10 +674,11 @@ function drawImageViewer(vIdx) {
   for (const [fid, ent] of Object.entries(m.edges || {})) {
     if (!ent || ent.visible !== true || !Array.isArray(ent.points) || ent.points.length < 2) continue;
     const active = fid === APP.activeFeature || fid === APP.selectedEdge || (v.hover && v.hover.fid === fid);
+    const linked = modEdgeSet.has(fid);
     const pts = ent.points.map(q => toScreen(q.x, q.y));
     g.strokeStyle = '#000'; g.lineWidth = 4;
     g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); pts.slice(1).forEach(q => g.lineTo(q[0], q[1])); g.stroke();
-    g.strokeStyle = active ? '#ffea00' : '#4fa3ff'; g.lineWidth = 2;
+    g.strokeStyle = active ? '#ffea00' : (linked ? '#4fa3ff' : '#ff55cc'); g.lineWidth = 2;
     g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); pts.slice(1).forEach(q => g.lineTo(q[0], q[1])); g.stroke();
     for (const q of pts) {
       g.fillStyle = active ? '#ffea00' : '#9ed9ff';
@@ -854,6 +866,20 @@ async function handleImageClick(vIdx, sx, sy, px, py) {
 
   let fid = APP.activeFeature;
   if (APP.tool === 'corr' && APP.selectedEdge) fid = APP.selectedEdge;
+  if (APP.tool === 'corr' && hit && fid && hit.fid !== fid) {
+    const r = await fetch('/api/marks/link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ photo: v.photo, set: APP.activeSet, from_id: hit.fid, to_id: fid }),
+    });
+    const res = await r.json();
+    if (!r.ok) { setStatus('Link failed: ' + (res.error || r.status), true); return; }
+    APP.project = res.project;
+    await loadMarks(v.photo, APP.activeSet);
+    renderAllUI();
+    setStatus(`Linked ${hit.fid} -> ${fid}`);
+    return;
+  }
   const wantEdge =
     APP.tool === 'edge' ||
     (APP.tool === 'corr' && isEdgeFeature(fid)) ||
@@ -994,12 +1020,14 @@ function drawWorldViewer() {
       const n = [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
       const nl = Math.hypot(n[0], n[1], n[2]) || 1;
       const shade = 0.45 + 0.55 * Math.abs((0.5*n[0] - 0.7*n[1] + 0.5*n[2]) / nl);
-      tris.push({ q, zAvg, shade });
+      tris.push({ q, zAvg, shade, sel: f.primitive === APP.selectedBlock });
     }
     tris.sort((a, b) => b.zAvg - a.zAvg);
     for (const t of tris) {
-      g.fillStyle = `rgb(${Math.round(50*t.shade)}, ${Math.round(165*t.shade)}, ${Math.round(70*t.shade)})`;
-      g.strokeStyle = 'rgba(20,55,28,0.6)';
+      g.fillStyle = t.sel
+        ? `rgb(${Math.round(95*t.shade)}, ${Math.round(215*t.shade)}, ${Math.round(95*t.shade)})`
+        : `rgb(${Math.round(50*t.shade)}, ${Math.round(165*t.shade)}, ${Math.round(70*t.shade)})`;
+      g.strokeStyle = t.sel ? 'rgba(255,234,0,0.55)' : 'rgba(20,55,28,0.6)';
       g.lineWidth = 1;
       g.beginPath();
       g.moveTo(t.q[0][0], t.q[0][1]);
@@ -1021,7 +1049,7 @@ function drawWorldViewer() {
         g.lineWidth = sel ? 2.8 : 1.3;
         g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
       }
-      APP.world.pickedEdges.push({ id: ed.id, x1: a[0], y1: a[1], x2: b[0], y2: b[1] });
+      APP.world.pickedEdges.push({ id: ed.id, prim: ed.primitive, x1: a[0], y1: a[1], x2: b[0], y2: b[1] });
     }
   }
 
@@ -1142,20 +1170,21 @@ function setupWorldViewerEvents() {
     }
 
     // Pick 3D model edge
-    let bestE = null, bestED = 10;
+    let bestEdge = null, bestED = 10;
     for (const ed of APP.world.pickedEdges) {
       const vx = ed.x2 - ed.x1, vy = ed.y2 - ed.y1;
       const l2 = vx*vx + vy*vy || 1;
       const t = Math.max(0, Math.min(1, ((mx - ed.x1)*vx + (my - ed.y1)*vy) / l2));
       const dist = Math.hypot(mx - (ed.x1 + t*vx), my - (ed.y1 + t*vy));
-      if (dist < bestED) { bestED = dist; bestE = ed.id; }
+      if (dist < bestED) { bestED = dist; bestEdge = ed; }
     }
-    if (bestE) {
-      APP.selectedEdge = bestE;
-      APP.activeFeature = bestE;
-      renderFeatureList(); drawWorldViewer();
+    if (bestEdge) {
+      APP.selectedEdge = bestEdge.id;
+      APP.activeFeature = bestEdge.id;
+      if (bestEdge.prim) APP.selectedBlock = bestEdge.prim;
+      renderFeatureList(); renderBlockForm(); drawWorldViewer();
       drawImageViewer(0); if (APP.dualView) drawImageViewer(1);
-      setStatus(`Selected model edge ${bestE}`);
+      setStatus(`Selected edge ${bestEdge.id} (block ${bestEdge.prim})`);
     }
   });
 }
@@ -1262,9 +1291,154 @@ function renderPhotoList() {
   }
 }
 
+function renderBlockForm() {
+  const pane = $('tab-block');
+  const mod = APP.project?.model;
+  const prims = mod?.primitives || {};
+  const names = Object.keys(prims);
+  const faces = ['f-x', 'f+x', 'f-y', 'f+y', 'f-z', 'f+z'];
+
+  let html = `<div style="display:flex;gap:3px;margin-bottom:5px;align-items:center">
+    <input id="blk-new-name" placeholder="new block" style="width:76px;background:#1a1c20;color:var(--text);border:1px solid #444a57;border-radius:2px;padding:1px 4px;font:inherit">
+    <select id="blk-new-kind"><option value="box">box</option><option value="cylinder">cyl</option></select>
+    <button id="blk-add">+Block</button>
+  </div>`;
+
+  if (!names.length) {
+    html += '<div style="color:var(--muted)">No blocks yet. Add a root block above.</div>';
+    pane.innerHTML = html;
+  } else {
+    if (!APP.selectedBlock || !prims[APP.selectedBlock]) APP.selectedBlock = names[0];
+    const bname = APP.selectedBlock;
+    const p = prims[bname];
+    const parentName = p.attach ? p.attach.to : '(root)';
+    const childrenTxt = p.children?.length ? p.children.join(', ') : '—';
+    const slots = p.type === 'cylinder' ? [['d', 0], ['h', 2]] : [['sx', 0], ['sy', 1], ['sz', 2]];
+
+    html += `<div style="display:flex;gap:4px;margin-bottom:4px;align-items:center">
+      <select id="blk-sel" style="flex:1">${names.map(n => `<option value="${n}" ${n === bname ? 'selected' : ''}>${n} (${prims[n].type})</option>`).join('')}</select>
+      <button id="blk-del" class="warn" ${names.length <= 1 ? 'disabled' : ''}>Del</button>
+    </div>
+    <div style="color:var(--muted);font-size:11px;margin-bottom:4px">Parent: <b>${parentName}</b> | Children: ${childrenTxt}</div>
+    <table class="mini"><tr><th>Axis</th><th>Symbol (refs)</th><th>Value (mm)</th><th>Fix</th></tr>`;
+
+    for (const [axLabel, slotIdx] of slots) {
+      const sym = String(p.size[slotIdx]);
+      const val = mod.dims[sym] ?? mod.guess?.[sym] ?? 100;
+      const locked = mod.spec_dims?.[sym] !== null && mod.spec_dims?.[sym] !== undefined;
+      const refs = mod.symbol_refs?.[sym] ?? 1;
+      html += `<tr>
+        <td>${axLabel}</td>
+        <td><input class="blk-sym" data-slot="${slotIdx}" value="${sym}" style="width:68px;background:#1a1c20;color:var(--text);border:1px solid #444a57;font-weight:${locked ? '700' : '400'};padding:0 3px;font-size:11px"> <small>(${refs})</small></td>
+        <td style="white-space:nowrap">
+          <input class="blk-val" data-slot="${slotIdx}" type="number" step="any" value="${val.toFixed(2)}" style="width:58px;background:#1a1c20;color:var(--text);border:1px solid #444a57;padding:0 3px;font-size:11px">
+          <button class="blk-step" data-slot="${slotIdx}" data-mul="0.9" title="-10%">-</button><button class="blk-step" data-slot="${slotIdx}" data-mul="1.1" title="+10%">+</button>
+        </td>
+        <td><input class="blk-lock" data-slot="${slotIdx}" type="checkbox" ${locked ? 'checked' : ''}></td>
+      </tr>`;
+    }
+    html += `</table>`;
+
+    if (p.attach) {
+      const otherNames = names.filter(n => n !== bname);
+      html += `<div style="margin-top:5px;padding-top:4px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;gap:3px;align-items:center;font-size:11px">
+        <span>Attach:</span>
+        <select id="att-to">${otherNames.map(n => `<option value="${n}" ${n === p.attach.to ? 'selected' : ''}>${n}</option>`).join('')}</select>
+        <select id="att-pf">${faces.map(f => `<option value="${f}" ${f === p.attach.parent_face ? 'selected' : ''}>p:${f}</option>`).join('')}</select>
+        <select id="att-sf">${faces.map(f => `<option value="${f}" ${f === p.attach.self_face ? 'selected' : ''}>s:${f}</option>`).join('')}</select>
+        <input id="att-tw" type="number" step="1" value="${p.attach.twist_deg}" style="width:42px;background:#1a1c20;color:var(--text);border:1px solid #444a57;padding:0 3px;font-size:11px" title="twist deg">°
+        <button id="att-apply">Apply</button>
+      </div>`;
+    }
+    pane.innerHTML = html;
+
+    $('blk-sel').onchange = e => { APP.selectedBlock = e.target.value; renderBlockForm(); drawWorldViewer(); };
+    $('blk-del').onclick = async () => {
+      const r = await fetch('/api/model/delete_block', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: bname }),
+      });
+      const res = await r.json();
+      if (!r.ok) { setStatus(res.error || 'Delete failed', true); return; }
+      APP.project = res; APP.selectedBlock = null;
+      fitWorldTargetToScene(); renderAllUI();
+      setStatus(`Deleted block ${bname}`);
+    };
+    const commitSlot = async (slotIdx, overrides = {}) => {
+      const symEl = pane.querySelector(`.blk-sym[data-slot="${slotIdx}"]`);
+      const valEl = pane.querySelector(`.blk-val[data-slot="${slotIdx}"]`);
+      const lockEl = pane.querySelector(`.blk-lock[data-slot="${slotIdx}"]`);
+      const upd = {
+        slot_index: +slotIdx,
+        symbol: symEl.value,
+        value: +valEl.value,
+        locked: lockEl.checked,
+        ...overrides,
+      };
+      const r = await fetch('/api/model/update', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: bname, slot_updates: [upd] }),
+      });
+      const res = await r.json();
+      if (!r.ok) { setStatus(res.error || 'Update failed', true); renderBlockForm(); return; }
+      APP.project = res;
+      fitWorldTargetToScene(); renderAllUI();
+      setStatus(`Updated ${bname} slot ${slotIdx}`);
+    };
+    pane.querySelectorAll('.blk-sym, .blk-val').forEach(el => { el.onchange = () => commitSlot(el.dataset.slot); });
+    pane.querySelectorAll('.blk-lock').forEach(el => { el.onchange = () => commitSlot(el.dataset.slot); });
+    pane.querySelectorAll('.blk-step').forEach(btn => {
+      btn.onclick = () => {
+        const s = btn.dataset.slot;
+        const valEl = pane.querySelector(`.blk-val[data-slot="${s}"]`);
+        valEl.value = (parseFloat(valEl.value) * parseFloat(btn.dataset.mul)).toFixed(2);
+        commitSlot(s);
+      };
+    });
+    if ($('att-apply')) {
+      $('att-apply').onclick = async () => {
+        const r = await fetch('/api/model/update', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: bname,
+            attach: {
+              to: $('att-to').value,
+              parent_face: $('att-pf').value,
+              self_face: $('att-sf').value,
+              twist_deg: +$('att-tw').value,
+            },
+          }),
+        });
+        const res = await r.json();
+        if (!r.ok) { setStatus(res.error || 'Attach failed', true); return; }
+        APP.project = res; fitWorldTargetToScene(); renderAllUI();
+        setStatus(`Updated ${bname} attach`);
+      };
+    }
+  }
+
+  $('blk-add').onclick = async () => {
+    const rawName = $('blk-new-name').value.trim() || `blk_${names.length + 1}`;
+    const r = await fetch('/api/model/add_block', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: rawName, kind: $('blk-new-kind').value, parent: APP.selectedBlock }),
+    });
+    const res = await r.json();
+    if (!r.ok) { setStatus(res.error || 'Add block failed', true); return; }
+    APP.project = res;
+    APP.selectedBlock = rawName;
+    if (!(APP.activeSet in (APP.project.feature_sets || {}))) {
+      APP.activeSet = APP.project.default_set;
+    }
+    fitWorldTargetToScene(); renderAllUI();
+    setStatus(`Added block ${rawName}`);
+  };
+}
+
 function renderAllUI() {
   renderPhotoList();
   renderFeatureList();
+  renderBlockForm();
   renderDimsAndChecks();
   renderCameraForm();
   drawImageViewer(0);
