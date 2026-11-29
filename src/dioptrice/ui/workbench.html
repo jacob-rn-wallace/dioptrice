@@ -337,6 +337,11 @@
           <select id="set-sel" style="flex:1"></select>
           <button id="b-undo" title="Undo last action">Undo</button>
         </div>
+        <div style="display:flex;gap:3px;padding:3px 6px;border-bottom:1px solid var(--border);background:var(--panel-dark)">
+          <input id="new-feat-id" type="text" placeholder="custom id (or auto)" style="flex:1;min-width:0;background:#1a1c20;color:var(--text);border:1px solid #444a57;border-radius:3px;padding:1px 5px;font:inherit">
+          <button id="b-add-pt" title="Add point feature">+Pt</button>
+          <button id="b-add-ed" title="Add edge feature">+Ed</button>
+        </div>
         <div id="feat-list" class="scroll"></div>
       </div>
       <div id="tab-dims" class="tab-pane scroll"></div>
@@ -381,6 +386,7 @@ const APP = {
   project: null,
   activeSet: 'default',
   activeFeature: null,
+  edgeIds: new Set(),
   tool: 'select', // select | point | edge | corr | del
   showReproj: true,
   wireMode: false,
@@ -440,14 +446,43 @@ function currentFeatureMeta(fid) {
 
 function isEdgeFeature(fid) {
   if (!fid) return false;
+  if (APP.edgeIds.has(fid)) return true;
   if (fid.includes('_e') || fid.includes('_E')) return true;
+  const v = APP.viewers[APP.activeViewer];
+  if (v?.photo) {
+    const m = getMarksObj(v.photo, APP.activeSet);
+    if (m.edges && fid in m.edges) return true;
+  }
   const edIds = new Set((APP.project?.model?.edges || []).map(e => e.id));
   return edIds.has(fid);
+}
+
+function nextAutoFeatureId(prefix) {
+  const list = (APP.project?.feature_sets || {})[APP.activeSet] || [];
+  const used = new Set(list.map(f => f[0]));
+  let idx = 1;
+  while (used.has(`${prefix}${idx}`)) idx += 1;
+  return `${prefix}${idx}`;
+}
+
+function addManualFeature(isEdge, explicitId = '') {
+  const clean = explicitId.trim() || nextAutoFeatureId(isEdge ? 'E' : 'P');
+  const sets = (APP.project.feature_sets ||= {});
+  const list = (sets[APP.activeSet] ||= []);
+  if (!list.some(f => f[0] === clean)) {
+    list.push([clean, APP.activeSet, clean, [20, 20]]);
+  }
+  if (isEdge) APP.edgeIds.add(clean);
+  APP.activeFeature = clean;
+  if (isEdge) APP.selectedEdge = clean;
+  renderFeatureList();
+  return clean;
 }
 
 async function fetchProject() {
   const r = await fetch('/api/project');
   APP.project = await r.json();
+  for (const eid of APP.project.edge_ids || []) APP.edgeIds.add(eid);
   if (!APP.activeSet || !(APP.activeSet in (APP.project.feature_sets || {}))) {
     APP.activeSet = APP.project.default_set || Object.keys(APP.project.feature_sets || {})[0] || 'default';
   }
@@ -496,6 +531,7 @@ async function loadMarks(photoId, fset) {
   const r = await fetch(`/api/marks?photo=${encodeURIComponent(photoId)}&set=${encodeURIComponent(fset)}`);
   if (r.ok) {
     const data = await r.json();
+    for (const eid of Object.keys(data.edges || {})) APP.edgeIds.add(eid);
     APP.marksCache[marksKey(photoId, fset)] = {
       tool: 'dioptrice_marker v1',
       set: fset,
@@ -776,16 +812,20 @@ function updateImageInfo(vIdx, sx, sy) {
   lg.drawImage(samp.canvas, Math.max(0, ix - 4), Math.max(0, iy - 2), 9, 5, 0, 0, 24, 11);
 }
 
-function advancePendingFeature() {
+function advancePendingFeature(kind = null) {
   const fList = (APP.project?.feature_sets || {})[APP.activeSet] || [];
   const v = APP.viewers[APP.activeViewer];
-  if (!fList.length || !v.photo) return;
+  if (!fList.length || !v.photo) { APP.activeFeature = null; return null; }
   const m = getMarksObj(v.photo, APP.activeSet);
   const curIdx = Math.max(0, fList.findIndex(f => f[0] === APP.activeFeature));
   for (let k = 1; k <= fList.length; k++) {
     const cand = fList[(curIdx + k) % fList.length][0];
-    if (!m.points[cand] && !m.edges[cand]) { APP.activeFeature = cand; return; }
+    if (kind === 'edge' && !isEdgeFeature(cand)) continue;
+    if (kind === 'point' && isEdgeFeature(cand)) continue;
+    if (!m.points[cand] && !m.edges[cand]) { APP.activeFeature = cand; return cand; }
   }
+  APP.activeFeature = null;
+  return null;
 }
 
 async function handleImageClick(vIdx, sx, sy, px, py) {
@@ -814,16 +854,25 @@ async function handleImageClick(vIdx, sx, sy, px, py) {
 
   let fid = APP.activeFeature;
   if (APP.tool === 'corr' && APP.selectedEdge) fid = APP.selectedEdge;
-  if (!fid) return;
+  const wantEdge =
+    APP.tool === 'edge' ||
+    (APP.tool === 'corr' && isEdgeFeature(fid)) ||
+    (APP.tool !== 'point' && isEdgeFeature(fid));
+
+  if (v.pendingEdge && v.pendingEdge.fid) {
+    fid = v.pendingEdge.fid;
+  } else if (!fid || (wantEdge !== isEdgeFeature(fid)) || m.points[fid] || m.edges[fid]) {
+    const pending = advancePendingFeature(wantEdge ? 'edge' : 'point');
+    fid = pending || addManualFeature(wantEdge);
+  }
   const meta = currentFeatureMeta(fid);
-  const wantEdge = APP.tool === 'edge' || (APP.tool === 'corr' && isEdgeFeature(fid)) || isEdgeFeature(fid);
 
   APP.undoStack.push({ photo: v.photo, fset: APP.activeSet, snapshot: JSON.stringify(m) });
   if (wantEdge) {
     if (!v.pendingEdge || v.pendingEdge.fid !== fid) {
       v.pendingEdge = { fid, x: px, y: py };
       setStatus(`Edge ${fid}: placed endpoint 1 (${px}, ${py}); click endpoint 2`);
-      drawImageViewer(vIdx);
+      renderFeatureList(); drawImageViewer(vIdx);
       return;
     }
     m.edges[fid] = {
@@ -831,13 +880,14 @@ async function handleImageClick(vIdx, sx, sy, px, py) {
       visible: true,
       points: [{ x: v.pendingEdge.x, y: v.pendingEdge.y }, { x: px, y: py }],
     };
+    APP.edgeIds.add(fid);
     v.pendingEdge = null;
-    if (APP.tool !== 'corr') advancePendingFeature();
+    if (APP.tool !== 'corr') advancePendingFeature('edge');
     await saveMarks(v.photo, APP.activeSet);
     renderFeatureList(); drawImageViewer(vIdx); drawWorldViewer();
   } else {
     m.points[fid] = { group: meta[1], x: px, y: py, visible: true };
-    if (APP.tool !== 'corr') advancePendingFeature();
+    if (APP.tool !== 'corr') advancePendingFeature('point');
     await saveMarks(v.photo, APP.activeSet);
     renderFeatureList(); drawImageViewer(vIdx); drawWorldViewer();
   }
@@ -1225,6 +1275,13 @@ function renderAllUI() {
 function setTool(t) {
   APP.tool = t;
   ['select', 'point', 'edge', 'corr', 'del'].forEach(id => $('t-' + id).classList.toggle('active', id === t));
+  if (t === 'point') {
+    if (APP.activeFeature && isEdgeFeature(APP.activeFeature)) advancePendingFeature('point');
+    renderFeatureList();
+  } else if (t === 'edge') {
+    if (APP.activeFeature && !isEdgeFeature(APP.activeFeature)) advancePendingFeature('edge');
+    renderFeatureList();
+  }
 }
 
 async function runSolve(mode) {
@@ -1301,6 +1358,20 @@ $('b-undo').onclick = async () => {
   APP.marksCache[marksKey(prev.photo, prev.fset)] = JSON.parse(prev.snapshot);
   await saveMarks(prev.photo, prev.fset);
   renderFeatureList(); drawImageViewer(0); if (APP.dualView) drawImageViewer(1);
+};
+$('b-add-pt').onclick = () => {
+  const el = $('new-feat-id');
+  const fid = addManualFeature(false, el.value);
+  el.value = '';
+  setTool('point');
+  setStatus(`Ready to place point ${fid}`);
+};
+$('b-add-ed').onclick = () => {
+  const el = $('new-feat-id');
+  const fid = addManualFeature(true, el.value);
+  el.value = '';
+  setTool('edge');
+  setStatus(`Ready to place edge ${fid}`);
 };
 $('b-init').onclick = () => runSolve('facade_init');
 $('b-solve-model').onclick = () => runSolve('model');

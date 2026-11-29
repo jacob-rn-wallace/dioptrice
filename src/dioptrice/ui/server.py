@@ -443,12 +443,23 @@ class _WorkbenchState:
                     },
                 }
 
+            all_edge_ids: set[str] = set()
+            if self.config.spec is not None:
+                ed_3d = model.model_edges(self.config.spec, self.config.spec.initial_dims())
+                for ins in self.config.spec.instances:
+                    for pn, ek in ed_3d:
+                        all_edge_ids.add(model.feature_id(ins, pn, ek))
+            for pm in marks_by_set.values():
+                for mf in pm.values():
+                    all_edge_ids.update(mf.edge_states)
+
             return {
                 "title": self.config.title,
                 "project_root": str(self.config.project_root),
                 "default_set": self.config.default_set,
                 "photos": photos,
                 "feature_sets": self._feature_sets_payload(marks_by_set),
+                "edge_ids": sorted(all_edge_ids),
                 "model": self._current_model_payload(),
                 "reference": ref_payload,
                 "solve": solve,

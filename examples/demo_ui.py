@@ -7,6 +7,8 @@ then starts ``dioptrice ui`` so you can explore the interface immediately.
 
 Usage:
     python examples/demo_ui.py
+    python examples/demo_ui.py --photos-only
+    python examples/demo_ui.py --no-marks
     python examples/demo_ui.py --out-dir /tmp/my-demo --port 8770
     python examples/demo_ui.py --no-serve
 """
@@ -17,6 +19,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
@@ -136,13 +139,20 @@ def prepare_demo_project(
     seed: int = 2026,
     noise_px: float = 0.6,
     image_size: tuple[int, int] = (1600, 1200),
-) -> dict[str, Path]:
-    """Populate ``out_dir`` with synthetic PNG photos, model, ref, checks, and marks."""
+    include_marks: bool = True,
+    photos_only: bool = False,
+) -> dict[str, Path | None]:
+    """Populate ``out_dir`` with synthetic PNG photos and optional model/ref/marks."""
     root = Path(out_dir).resolve()
     photos_dir = root / "photos"
     marks_dir = root / "box_cylinder-marks"
+    if marks_dir.exists() and (photos_only or not include_marks):
+        shutil.rmtree(marks_dir)
+    if (root / "default-marks").exists() and photos_only:
+        shutil.rmtree(root / "default-marks")
     photos_dir.mkdir(parents=True, exist_ok=True)
-    marks_dir.mkdir(parents=True, exist_ok=True)
+    if not photos_only:
+        marks_dir.mkdir(parents=True, exist_ok=True)
 
     spec = build_example_spec()
     truth_dims = {
@@ -246,7 +256,21 @@ def prepare_demo_project(
             edges=edge_marks,
             states=states,
         )
-        marks.save_mark_file(mf, marks_dir / f"box_cylinder-marks-{photo_id}.json")
+        if include_marks and not photos_only:
+            marks.save_mark_file(mf, marks_dir / f"box_cylinder-marks-{photo_id}.json")
+
+    if photos_only:
+        for stale in (root / "model.json", root / "ref.json", root / "checks.json"):
+            if stale.exists():
+                stale.unlink()
+        return {
+            "project_root": root,
+            "photos_dir": photos_dir,
+            "marks_dir": None,
+            "model_path": None,
+            "ref_path": None,
+            "checks_path": None,
+        }
 
     model_path = root / "model.json"
     ref_path = root / "ref.json"
@@ -288,26 +312,49 @@ def main(argv: list[str] | None = None) -> int:
         default=str(Path(tempfile.gettempdir()) / "dioptrice-demo"),
         help="Directory where demo photos, model, ref, and marks are written",
     )
+    parser.add_argument(
+        "--photos-only",
+        action="store_true",
+        help="Start from only the rendered photos (no model, reference, or marks) for manual point/edge picking",
+    )
+    parser.add_argument(
+        "--no-marks",
+        action="store_true",
+        help="Keep model.json and ref.json loaded, but start with empty marks so you place features manually",
+    )
     parser.add_argument("--port", type=int, default=8770)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-serve", action="store_true", help="Only write files; do not start server")
     args = parser.parse_args(argv)
 
-    paths = prepare_demo_project(args.out_dir)
+    paths = prepare_demo_project(
+        args.out_dir,
+        include_marks=not args.no_marks,
+        photos_only=args.photos_only,
+    )
     print(f"Prepared Dioptrice UI demo project in: {paths['project_root']}")
+    if args.photos_only:
+        print("Mode: photos-only (select Point (P) or Edge (E) and click to pick features manually)")
+    elif args.no_marks:
+        print("Mode: unmarked (model + reference loaded; pick features manually)")
     if args.no_serve:
         return 0
 
     from dioptrice.cli import _load_checks_json
 
+    chk_specs = (
+        _load_checks_json(paths["checks_path"])
+        if paths["checks_path"] is not None
+        else ()
+    )
     serve_workbench(
-        project_root=paths["project_root"],
+        project_root=paths["project_root"],  # type: ignore[arg-type]
         image_dir=paths["photos_dir"],
-        marks_paths=[paths["marks_dir"]],
+        marks_paths=[paths["marks_dir"]] if paths["marks_dir"] is not None else (),
         model_path=paths["model_path"],
         ref_path=paths["ref_path"],
-        check_specs=_load_checks_json(paths["checks_path"]),
-        solve_out=paths["project_root"] / "solve.json",
+        check_specs=chk_specs,
+        solve_out=paths["project_root"] / "solve.json",  # type: ignore[operator]
         port=args.port,
         open_browser=not args.no_browser,
     )

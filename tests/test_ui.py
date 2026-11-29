@@ -257,3 +257,66 @@ def test_demo_ui_prepare_and_solve():
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+
+def test_demo_ui_photos_only_and_freeform_marks():
+    sys.path.insert(0, str(ROOT / "examples"))
+    import demo_ui
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        d = Path(tmpdir)
+        # First verify --no-marks leaves marks empty while preserving model/ref
+        nm = demo_ui.prepare_demo_project(d / "no_marks", image_size=(640, 480), include_marks=False)
+        assert nm["model_path"] is not None and nm["model_path"].is_file()
+        assert list(nm["marks_dir"].glob("*.json")) == []  # type: ignore[union-attr]
+
+        # Now verify --photos-only creates ONLY photos and supports manual freeform points/edges
+        po = demo_ui.prepare_demo_project(d / "photos_only", image_size=(640, 480), photos_only=True)
+        assert po["model_path"] is None and po["ref_path"] is None and po["marks_dir"] is None
+        assert (po["photos_dir"] / "shot_00.png").is_file()  # type: ignore[operator]
+
+        srv, _ = create_workbench_server(
+            project_root=po["project_root"],  # type: ignore[arg-type]
+            image_dir=po["photos_dir"],
+            port=0,
+        )
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            proj0 = _get_json(base + "/api/project")
+            assert len(proj0["photos"]) == 8
+            assert proj0["model"] is None and proj0["reference"] is None
+            assert proj0["feature_sets"]["default"] == []
+
+            # Save manual freeform point P1 and edge E1 on shot_00
+            _post_json(
+                base + "/api/marks",
+                {
+                    "photo": "shot_00",
+                    "set": "default",
+                    "data": {
+                        "tool": "dioptrice_marker v1",
+                        "set": "default",
+                        "photo": "shot_00",
+                        "width": 640,
+                        "height": 480,
+                        "points": {"P1": {"group": "default", "x": 100.0, "y": 120.0, "visible": True}},
+                        "edges": {
+                            "E1": {
+                                "group": "default",
+                                "visible": True,
+                                "points": [{"x": 10.0, "y": 20.0}, {"x": 80.0, "y": 90.0}],
+                            }
+                        },
+                    },
+                },
+            )
+            proj1 = _get_json(base + "/api/project")
+            assert "E1" in proj1["edge_ids"]
+            assert {f[0] for f in proj1["feature_sets"]["default"]} == {"P1", "E1"}
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
