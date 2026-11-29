@@ -16,9 +16,8 @@ Robust nonlinear least squares over model parameters, instance placements and al
 ## Reports
 Per quantity: value, sd, tier (stated / derived / inferred / unknown as in the research repository), which photographs support it; independent checks with the number of sigmas; per-photograph residuals and the worst observations; what is NOT determined.
 
-## Worked examples planned
+## Worked examples
 1. Synthetic box-and-cylinder object with a known-size reference plate (the test of record).
-2. HERO-1 pilot (Heathkit ET-18 robot): the body as one rigid group, 4 to 6 parts of documented size as reference features, about 15 photographs, one published overall dimension kept out of the fit as the independent check; the head and arm as separate groups later. Sizes come from the manual and datasheets (to be supplied by the project owner; do not guess them).
 
 ## Prior-art and patent review
 Two US patents found during initial literature searches were reviewed before implementing `model.py` and `bundle.py`:
