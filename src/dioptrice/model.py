@@ -50,6 +50,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 import cv2
@@ -262,7 +263,7 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
 
         def _sym_or_num(v: Any, what: str) -> str | float:
             if isinstance(v, str):
-                if v not in dims:
+                if _symbol_name(v) not in dims:
                     raise ModelError(f"Primitive {pname!r} references unknown symbol {v!r} ({what})")
                 return v
             return float(v)
@@ -411,8 +412,21 @@ def face_vector(face: str) -> np.ndarray:
     return out
 
 
+_SCALED = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*\*\s*([A-Za-z_]\w*)\s*$")
+
+
+def _symbol_name(v: str) -> str:
+    """Dimension symbol referenced by ``v``: ``"w"`` or a scaled form such as ``"2*w"``."""
+    m = _SCALED.match(v)
+    return m.group(2) if m else v
+
+
 def _num(dims: Mapping[str, float], v: str | float) -> float:
-    return float(dims[v]) if isinstance(v, str) else float(v)
+    """Numeric value of a size: a number, a symbol name, or ``"k*symbol"`` (k a number)."""
+    if isinstance(v, str):
+        m = _SCALED.match(v)
+        return float(m.group(1)) * float(dims[m.group(2)]) if m else float(dims[v])
+    return float(v)
 
 
 def primitive_params(

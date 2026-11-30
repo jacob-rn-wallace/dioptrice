@@ -1148,6 +1148,7 @@ def solve_model_bundle(
     fix_first_dim_for_scale: bool | None = None,
     skip_photos: Iterable[str] = (),
     options: BundleOptions | None = None,
+    focal_guesses: Mapping[str, float] | None = None,
 ) -> ModelBundleResult:
     """Jointly solve model dimensions, instance placements, and cameras over points and edges."""
     opts = options or BundleOptions()
@@ -1209,7 +1210,7 @@ def solve_model_bundle(
 
     if not cam_vecs:
         cam_vecs, dims_est = facade_initial_estimate(
-            spec, edge_obs, sizes, instance_poses=poses_start
+            spec, edge_obs, sizes, instance_poses=poses_start, focal_guesses=focal_guesses
         )
         if initial_dims is None:
             dims_start = dims_est

@@ -29,7 +29,7 @@ def _scripts_and_links():
 def test_studio_files_referenced_by_the_page_exist_and_load_in_order():
     _, scripts, links = _scripts_and_links()
     assert links == ["css/tokens.css", "css/studio.css"]
-    assert len(scripts) == 14 and scripts == sorted(scripts)  # numeric prefixes give the load order
+    assert len(scripts) == 15 and scripts == sorted(scripts)  # numeric prefixes give the load order
     for rel in scripts + links:
         assert (STUDIO_DIR / rel).is_file(), rel
     # the design tokens live in one file and nowhere else

@@ -345,6 +345,13 @@
           </div>
 
           <div class="sec-card">
+            <div class="sec-head"><span>Backend Solve (Python)</span></div>
+            <button class="btn btn-primary" id="btn-solve-backend" style="width:100%;padding:6px 10px;">Solve with uncertainties</button>
+            <div class="be-foot">Solves dimensions and cameras together, including focal length and principal point, and reports a standard deviation per dimension. Slower than the browser solver; needs the Studio opened through <span class="mono">dioptrice ui</span> at /studio/.</div>
+            <div id="backend-report"></div>
+          </div>
+
+          <div class="sec-card">
             <div class="sec-head"><span>Perturbation &amp; Ground Truth</span></div>
             <button class="btn btn-sm" id="btn-perturb-all" style="width:100%;border-color:rgba(245,158,11,0.5);color:#fcd34d;">Perturb Model &amp; Cameras (±20%, ±10°)</button>
             <div class="solver-grid-2">
@@ -519,6 +526,7 @@
 <script src="js/11-export.js"></script>
 <script src="js/12-project.js"></script>
 <script src="js/13-events.js"></script>
-<script src="js/14-boot.js"></script>
+<script src="js/14-backend.js"></script>
+<script src="js/15-boot.js"></script>
 </body>
 </html>

@@ -30,7 +30,7 @@ import webbrowser
 import cv2
 import numpy as np
 
-from dioptrice import bundle, checks, marks, model, refobj
+from dioptrice import bundle, checks, marks, model, refobj, studio_bridge
 from dioptrice.bundle import BundleError, BundleOptions
 from dioptrice.checks import CheckSpec
 from dioptrice.marker.server import marks_filename, resolve_output_dir, write_mark_json
@@ -1237,6 +1237,16 @@ def create_workbench_server(
                     self._send_json(400, {"error": str(exc)})
                     return
                 self._send_json(200, {"saved": rel})
+                return
+
+            if parsed.path == "/api/studio/solve":
+                try:
+                    self._send_json(200, studio_bridge.solve_studio_project(body))
+                except (ValueError, KeyError, BundleError, MarkError) as exc:
+                    # BridgeError and ModelError are ValueErrors; a KeyError means a malformed payload
+                    self._send_json(400, {"error": f"{type(exc).__name__}: {exc}"})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
                 return
 
             if parsed.path == "/api/solve":

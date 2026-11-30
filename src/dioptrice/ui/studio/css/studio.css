@@ -954,3 +954,19 @@
     transition: opacity 0.18s ease, transform 0.18s ease; z-index: 999;
   }
   #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* ---- Backend solve report ---- */
+  #backend-report { margin-top: 8px; font-size: 11px; }
+  .be-head { color: var(--text-secondary); margin-bottom: 6px; }
+  .be-sub { margin: 8px 0 3px; color: var(--text-muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .be-table { width: 100%; border-collapse: collapse; }
+  .be-table th { text-align: left; color: var(--text-muted); font-size: 9.5px; font-weight: 600; padding: 2px 4px; }
+  .be-table td { padding: 2px 4px; border-top: 1px solid var(--border); color: var(--text-primary); }
+  .be-chip { padding: 1px 6px; border-radius: var(--radius-pill); font-size: 9.5px; border: 1px solid var(--border-strong); color: var(--text-secondary); }
+  .be-chip.be-determined { color: var(--emerald); background: var(--emerald-soft); border-color: transparent; }
+  .be-chip.be-weak { color: var(--amber); background: var(--amber-soft); border-color: transparent; }
+  .be-chip.be-not-determined { color: var(--rose); background: var(--rose-soft); border-color: transparent; }
+  .be-list { margin: 8px 0 0; padding-left: 16px; }
+  .be-list.be-warn { color: var(--amber); }
+  .be-list.be-note { color: var(--text-secondary); }
+  .be-foot { margin-top: 6px; font-size: 10px; color: var(--text-muted); line-height: 1.4; }

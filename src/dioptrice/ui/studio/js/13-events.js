@@ -551,6 +551,7 @@ function bindEvents() {
   document.getElementById('btn-undo').addEventListener('click', performUndo);
   document.getElementById('btn-redo').addEventListener('click', performRedo);
   document.getElementById('btn-solve-full').addEventListener('click', runFull3StageSolve);
+  document.getElementById('btn-solve-backend').addEventListener('click', solveOnBackend);
   document.getElementById('btn-solve-s1').addEventListener('click', () => { pushUndo('Stage 1 Rotations'); runStage1Rotations(); });
   document.getElementById('btn-solve-s2').addEventListener('click', () => { pushUndo('Stage 2 Linear'); runStage2Linear(); });
   document.getElementById('btn-solve-s3').addEventListener('click', () => { pushUndo('Stage 3 LM'); runStage3LM(14, null, false); });
