@@ -164,7 +164,8 @@ def test_studio_project_round_trips_through_the_backend_solver():
     assert not bad, f"dimensions off truth by more than 1 percent: {bad}"
 
     # the dome is observed through its horizon points (the demo marks them in every view that shows it)
-    assert rep["n_horizons"] >= 6 and rep["symbols"]["dome_r"]["status"] == "determined"
+    # marks are the visible parts only: about 150 links and 5 horizons (hidden edges and clicks are no longer included)
+    assert rep["n_horizons"] >= 4 and rep["symbols"]["dome_r"]["status"] == "determined"
     assert abs(rep["symbols"]["dome_r"]["value"] - truth["dome_r"]["value"]) < 0.02 * truth["dome_r"]["value"]
     assert rep["symbols"]["main_y"]["status"] == "locked"
 
@@ -306,6 +307,10 @@ def _studio_silo_payload(noise_px: float = 0.5, seed: int = 5):
 
     rng = np.random.default_rng(seed)
     t = truth
+    # occluders: the true solids' faces (in Studio units, y up), used only to decide what is visible
+    truth_spec = sb.build_spec({k: dict(v, value=truth[k], isConst=True) for k, v in symbols.items()}, blocks, [], 1.0)
+    tris = synthetic.scene_triangles(truth_spec, truth_spec.initial_dims())
+    tris_excl = {b: synthetic.scene_triangles(truth_spec, truth_spec.initial_dims(), exclude=(b,)) for b in ("tank", "roof")}
     y_tank0, y_roof0 = t["base_y"], t["base_y"] + t["tank_h"]
     solids = {
         "tank": np.vstack([ring(y_tank0, t["tank_r"]), ring(y_roof0, t["tank_r"])]),
@@ -321,16 +326,24 @@ def _studio_silo_payload(noise_px: float = 0.5, seed: int = 5):
                "RY": float(np.degrees(np.arctan2(z[0], z[2]))), "RZ": 0.0}
         f, w, h = 800.0, 768, 512
         feats, limbs = [], []
+        cam_syn = synthetic.SyntheticCamera(
+            name="c", width=w, height=h, f_px=f, pp_offset=(0.0, 0.0),
+            rvec=sb.studio_to_camera(ext)[0], t=sb.studio_to_camera(ext)[1],
+        )
         for j, (p0, p1) in enumerate(world_edges(truth)["base"]):
-            uv, dz = project(ext, f, w, h, [p0, p1])
-            if np.all(dz > 0.2) and np.all((uv[:, 0] > 8) & (uv[:, 0] < w - 8) & (uv[:, 1] > 8) & (uv[:, 1] < h - 8)):
+            run = synthetic.visible_run(cam_syn, np.array(p0, float), np.array([*p1], float), tris, margin_px=8.0)  # visible part only
+            if run is not None and np.linalg.norm(run[1] - run[0]) > 30:
                 n = rng.normal(0, noise_px, (2, 2))
-                feats.append({"x1": uv[0, 0] + n[0, 0], "y1": uv[0, 1] + n[0, 1], "x2": uv[1, 0] + n[1, 0],
-                              "y2": uv[1, 1] + n[1, 1], "corr": {"blockId": "base", "edgeIndex": j}})
+                feats.append({"x1": run[0][0] + n[0, 0], "y1": run[0][1] + n[0, 1], "x2": run[1][0] + n[1, 0],
+                              "y2": run[1][1] + n[1, 1], "corr": {"blockId": "base", "edgeIndex": j}})
         for bid, P in solids.items():
             uv, dz = project(ext, f, w, h, P)
             hv = uv[ConvexHull(uv).vertices]
-            pick = synthetic.outline_clicks(hv, 10) + rng.normal(0, noise_px, (10, 2))
+            pick, zp = synthetic.outline_clicks(hv, 10, dz[ConvexHull(uv).vertices])
+            pick = pick[synthetic.visible_clicks(cam_syn, pick, tris_excl[bid], zp)]  # not hidden behind another solid
+            if len(pick) < 5:
+                continue
+            pick = pick + rng.normal(0, noise_px, pick.shape)
             if np.all(dz > 0.2) and np.all((pick[:, 0] > 0) & (pick[:, 0] < w) & (pick[:, 1] > 0) & (pick[:, 1] < h)):
                 limbs.append({"blockId": bid, "points": [{"x": float(a), "y": float(b)} for a, b in pick]})
         cams.append({"id": f"S{i}.png", "width": w, "height": h, "ext": ext, "intr": {"f": f, "u0": w / 2, "v0": h / 2},
@@ -344,11 +357,14 @@ def test_bridge_recovers_cylinder_and_cone_from_outline_points():
     # the marks come from the truth, but the payload's geometry is 20 percent off: fix the matching
     # by building the Studio edges from the payload's own (guess) symbols, as the page would
     rep = sb.solve_studio_project(dict(payload, seed_cameras=False))
-    assert rep["n_horizons"] >= 8 and rep["horizon_rms_px2000"] < 3.0
+    assert rep["n_horizons"] >= 6 and rep["horizon_rms_px2000"] < 3.0
     for name in ("base_x", "base_z", "tank_r", "tank_h", "roof_h"):
         s = rep["symbols"][name]
-        assert s["status"] in ("determined", "weak"), (name, s)
-        assert abs(s["value"] - truth[name]) < 0.05 * truth[name] + 0.02, (name, s["value"], truth[name])
+        err = abs(s["value"] - truth[name])
+        flagged = s["status"] not in ("determined",)
+        assert flagged or (err < 0.05 * truth[name] + 0.02 and err < 4 * s["sd"]), (name, s, truth[name])
+    for name in ("tank_r", "tank_h", "roof_h"):  # the outline-only solids should be determined, not just flagged
+        assert rep["symbols"][name]["status"] == "determined", (name, rep["symbols"][name])
     assert rep["symbols"]["base_y"]["status"] == "locked"
 
 

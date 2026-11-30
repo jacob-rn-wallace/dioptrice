@@ -271,8 +271,9 @@ def prepare_problem(payload: Mapping[str, Any]) -> dict[str, Any]:
     parentId, params, relation}), ``cameras`` (list of {id, width, height, ext, intr,
     locks, features: [{x1, y1, x2, y2, corr: {blockId, edgeIndex}}]}) and
     ``world_edges`` (block id -> list of [p0, p1] world endpoints, indexed by edge index).
-    Optional ``seed_cameras`` (default true): start from the Studio's camera poses and focal
-    lengths; false estimates them from scratch (Facade section 5.4.3), which is less robust.
+    Optional ``seed_cameras``: ``"auto"`` (default) tries a start from scratch (Facade section 5.4.3)
+    and a start from the Studio's camera poses and focal lengths and keeps the better fit; true or
+    false forces one of them.
     """
     for key in ("symbols", "blocks", "cameras", "world_edges"):
         if key not in payload:
@@ -395,9 +396,8 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
     symbols = payload["symbols"]
     spec, k, notes, mfs = prob["spec"], prob["k"], prob["notes"], prob["mfs"]
     focal, seeds, n_links, n_limbs = prob["focal"], prob["seeds"], prob["n_links"], prob["n_limbs"]
-    try:
-        use_seeds = bool(payload.get("seed_cameras", True)) and len(seeds) == len(mfs)
-        res = bundle.solve_model_bundle(
+    def run(use_seeds: bool) -> bundle.ModelBundleResult:
+        return bundle.solve_model_bundle(
             spec,
             mfs,
             fix_instance_poses=True,
@@ -405,10 +405,36 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
             initial_cameras=seeds if use_seeds else None,
             options=bundle.BundleOptions(),
         )
-        notes.append(
-            "Started from the Studio's camera poses." if use_seeds
-            else "Camera poses were estimated from scratch (Facade section 5.4.3)."
-        )
+
+    mode = payload.get("seed_cameras", "auto")
+    can_seed = len(seeds) == len(mfs)
+    try:
+        if mode == "auto" and can_seed:
+            # Neither start always converges within the iteration limit (a seeded start can stall on few
+            # marks; a from-scratch start needs enough edges), so try both and keep the better fit.
+            fits: dict[str, bundle.ModelBundleResult] = {}
+            for name, flag in (("from scratch", False), ("from the Studio's poses", True)):
+                try:
+                    fits[name] = run(flag)
+                except bundle.BundleError:
+                    pass
+            if not fits:
+                raise bundle.BundleError("no start converged to a model")
+            score = lambda r: r.stage_rms_px2000.get("B_all_cams_model", (0.0, math.inf))[1]  # noqa: E731
+            how = min(fits, key=lambda k: score(fits[k]))
+            res = fits[how]
+            notes.append(
+                f"Started {how}"
+                + (f" (the other start fitted worse: {', '.join(f'{k} {score(v):.2f} px' for k, v in fits.items() if k != how)})" if len(fits) > 1 else "")
+                + "."
+            )
+        else:
+            use_seeds = bool(mode) and mode != "auto" and can_seed
+            res = run(use_seeds)
+            notes.append(
+                "Started from the Studio's camera poses." if use_seeds
+                else "Camera poses were estimated from scratch (Facade section 5.4.3)."
+            )
     except bundle.BundleError as exc:
         raise BridgeError(f"Solver could not start: {exc}") from exc
 

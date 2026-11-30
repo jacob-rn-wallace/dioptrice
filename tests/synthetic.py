@@ -277,6 +277,8 @@ def observe_scene(
     noise_px: float = 1.0,
     seed: int = 0,
     drop_prob: float = 0.0,
+    occluders: np.ndarray | None = None,
+    min_edge_px: float = 40.0,
 ) -> dict[str, dict]:
     """Generate noisy 2D point and edge-segment marks for each camera."""
     rng = np.random.default_rng(seed)
@@ -307,6 +309,17 @@ def observe_scene(
         cam_edges: dict[str, dict] = {}
         for ek in edge_keys:
             p0, p1 = edges_3d[ek]
+            if occluders is not None:  # a real photograph shows only the unoccluded part of an edge
+                run = visible_run(cam, np.asarray(p0, float), np.asarray(p1, float), occluders)
+                if run is None or np.linalg.norm(run[1] - run[0]) < min_edge_px or rng.random() < drop_prob:
+                    cam_edges[ek] = {"visible": False, "pending": False}
+                    continue
+                noisy = np.vstack(run) + rng.normal(0.0, noise_px, size=(2, 2))
+                cam_edges[ek] = {
+                    "visible": True, "pending": False,
+                    "points": [{"x": float(noisy[0, 0]), "y": float(noisy[0, 1])}, {"x": float(noisy[1, 0]), "y": float(noisy[1, 1])}],
+                }
+                continue
             seg_uv, seg_z = project_points(cam, np.vstack([p0, p1]))
             ok = np.all(seg_z > 1.0) and np.all(
                 (seg_uv[:, 0] >= 0.0)
@@ -448,10 +461,132 @@ def compare_cameras(
     }
 
 
-def outline_clicks(poly: np.ndarray, n: int) -> np.ndarray:
-    """``n`` points spaced evenly by arc length along a closed polygon (like clicks along an outline)."""
+def outline_clicks(poly: np.ndarray, n: int, z: np.ndarray | None = None):
+    """``n`` points spaced evenly by arc length along a closed polygon (like clicks along an outline).
+
+    With per-vertex depths ``z`` returns ``(points, depths)``, depths interpolated along the polygon.
+    """
     P = np.vstack([poly, poly[:1]])
     seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
     s = np.concatenate([[0.0], np.cumsum(seg)])
     targets = np.linspace(0.0, s[-1], n, endpoint=False) + 0.5 * s[-1] / n
-    return np.column_stack([np.interp(targets, s, P[:, 0]), np.interp(targets, s, P[:, 1])])
+    pts = np.column_stack([np.interp(targets, s, P[:, 0]), np.interp(targets, s, P[:, 1])])
+    if z is None:
+        return pts
+    zz = np.concatenate([z, z[:1]])
+    return pts, np.interp(targets, s, zz)
+
+
+# ---------------------------------------------------------------------------
+# Occlusion: only the visible part of an edge can be marked in a real photograph
+# ---------------------------------------------------------------------------
+
+
+def scene_triangles(spec, dims, exclude=()) -> np.ndarray:
+    """Faces of a ``dioptrice.model.ModelSpec`` as triangles ``(N, 3, 3)`` in the model frame.
+
+    Primitives named in ``exclude`` are left out (a solid never occludes its own outline).
+    """
+    from dioptrice import model
+
+    frames = model.primitive_frames(spec, dims)
+    tris: list[np.ndarray] = []
+    for name, prim in spec.primitives.items():
+        if name in exclude:
+            continue
+        R, t = frames[name]
+        if prim.kind == "box":
+            h = model.primitive_size(spec, dims, name) / 2.0
+            c = np.array([[sx * h[0], sy * h[1], sz * h[2]] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+            quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+            polys = [c[list(q)] for q in quads]
+        else:
+            polys = model.primitive_faces(spec, dims, name)
+        for poly in polys:
+            for i in range(1, len(poly) - 1):
+                tris.append(np.array([poly[0], poly[i], poly[i + 1]]) @ R.T + t)
+    return np.asarray(tris, dtype=float)
+
+
+def blocked(origin: np.ndarray, targets: np.ndarray, tris: np.ndarray, tol: float = 1e-3) -> np.ndarray:
+    """True for each target whose line of sight from ``origin`` crosses a triangle strictly before it."""
+    d = np.asarray(targets, float) - origin
+    e1, e2 = tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]
+    pvec = np.cross(d[:, None, :], e2[None])
+    det = np.einsum("tk,mtk->mt", e1, pvec)
+    ok = np.abs(det) > 1e-12
+    inv = 1.0 / np.where(ok, det, 1.0)
+    tvec = origin - tris[:, 0]
+    u = np.einsum("tk,mtk->mt", tvec, pvec) * inv
+    qvec = np.cross(tvec, e1)
+    v = np.einsum("mk,tk->mt", d, qvec) * inv
+    t = (np.einsum("tk,tk->t", e2, qvec))[None] * inv
+    hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-6) & (t < 1.0 - tol)
+    return hit.any(axis=1)
+
+
+def visible_run(cam, p0, p1, tris, n: int = 80, margin_px: float = 6.0):
+    """Longest part of the segment ``p0 p1`` that is in front of the camera, in frame and unoccluded.
+
+    Returns ``(q0, q1)`` pixel endpoints, or ``None``.
+    """
+    s = np.linspace(0.0, 1.0, n)
+    P = p0[None] + s[:, None] * (p1 - p0)[None]
+    uv, z = project_points(cam, P)
+    ok = (z > 1.0) & (uv[:, 0] > margin_px) & (uv[:, 0] < cam.width - margin_px) & (uv[:, 1] > margin_px) & (uv[:, 1] < cam.height - margin_px)
+    ok &= ~blocked(cam.centre, P, tris)
+    best, start = (0, -1), None
+    for i, flag in enumerate(list(ok) + [False]):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            if i - start > best[0]:
+                best = (i - start, start)
+            start = None
+    if best[0] < 3:
+        return None
+    a, b = best[1], best[1] + best[0] - 1
+    return uv[a].copy(), uv[b].copy()
+
+
+def visible_clicks(cam, pixels: np.ndarray, other_tris: np.ndarray, depths: np.ndarray, tol: float = 0.01) -> np.ndarray:
+    """Mask of clicked outline pixels not hidden behind another solid.
+
+    ``depths`` are the camera-axis depths of the outline points that were clicked. A click is hidden
+    when its viewing ray crosses a face of ``other_tris`` clearly in front of that point (more than
+    ``tol`` of the way); contact between two solids (a cone on its cylinder) is not hiding.
+    """
+    if len(other_tris) == 0:
+        return np.ones(len(pixels), dtype=bool)
+    K = cam.K
+    rays = np.column_stack([(pixels[:, 0] - K[0, 2]) / K[0, 0], (pixels[:, 1] - K[1, 2]) / K[1, 1], np.ones(len(pixels))])
+    targets = cam.centre[None] + (rays @ cam.R) * np.asarray(depths, float)[:, None]  # point at that depth on each ray
+    return ~blocked(cam.centre, targets, other_tris, tol=tol)
+
+
+def calibration_problems(res, truth, symbols, rel_tol: float = 0.04, abs_tol: float = 2.0, max_sigmas: float = 4.0):
+    """Symbols whose answer is wrong without being flagged as uncertain.
+
+    A dimension is *flagged* when its standard deviation is infinite or above a quarter of its
+    value (the solver says it is not determined or weak). An unflagged dimension must be within
+    ``max_sigmas`` standard deviations and within ``rel_tol * truth + abs_tol`` of the truth.
+    """
+    bad = []
+    for sym in symbols:
+        sd, v = res.sd.get(sym), res.dims[sym]
+        if sd is None or not np.isfinite(sd) or sd > 0.25 * v:
+            continue
+        err = abs(v - truth[sym])
+        if err > max_sigmas * sd or err > rel_tol * truth[sym] + abs_tol:
+            bad.append((sym, round(v, 3), truth[sym], round(float(sd), 3)))
+    return bad
+
+
+def flagged_symbols(res, symbols):
+    """Symbols the solver reports as not determined or weak."""
+    out = []
+    for sym in symbols:
+        sd, v = res.sd.get(sym), res.dims[sym]
+        if sd is None or not np.isfinite(sd) or sd > 0.25 * v:
+            out.append(sym)
+    return out

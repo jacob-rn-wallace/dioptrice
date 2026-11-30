@@ -44,7 +44,7 @@ function predictedOutline(cam, blockId) {
   const info = curvedInfo(blockId);
   if (!info) return [];
   const C = [cam.ext.X, cam.ext.Y, cam.ext.Z];
-  const proj = pts => { const q = pts.map(p => projectPointToCamera(cam, p, false)); return q.some(x => !x) ? null : q.map(x => [x[0], x[1]]); };
+  const proj = pts => { const q = pts.map(p => projectPointToCamera(cam, p, false)); return q.some(x => !x) ? null : q.map(x => [x[0], x[1], x[2]]); };  // [u, v, depth]
   const frame = n => { const a = Vec3.norm(Vec3.cross(n, Math.abs(n[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0])); return [a, Vec3.cross(n, a)]; };
   const ring = (c, r, a, b, n = 96) => Array.from({ length: n }, (_, i) => {
     const t = 2 * Math.PI * i / n; return Vec3.add(c, Vec3.add(Vec3.scale(a, r * Math.cos(t)), Vec3.scale(b, r * Math.sin(t))));
@@ -160,12 +160,13 @@ function deleteHorizonOfSelectedBlock() {
 }
 
 // Synthetic horizon clicks along the true outline (used by the demo project): n points by arc length.
+// Only clicks a person could make: a click whose line of sight is blocked by another block is dropped.
 function syntheticHorizon(cam, blockId, n = 8) {
   const pls = predictedOutline(cam, blockId);
   if (!pls.length) return null;
-  const pts = [];
   const lens = pls.map(pl => pl.slice(1).reduce((s, q, i) => s + Math.hypot(q[0] - pl[i][0], q[1] - pl[i][1]), 0));
   const total = lens.reduce((a, b) => a + b, 0);
+  const pts = [];
   for (let k = 0; k < n; k++) {
     let s = (k + 0.5) / n * total;
     for (let r = 0; r < pls.length; r++) {
@@ -173,7 +174,11 @@ function syntheticHorizon(cam, blockId, n = 8) {
         const pl = pls[r]; let acc = 0;
         for (let i = 0; i + 1 < pl.length; i++) {
           const L = Math.hypot(pl[i + 1][0] - pl[i][0], pl[i + 1][1] - pl[i][1]);
-          if (acc + L >= s) { const t = (s - acc) / (L || 1); pts.push({ x: pl[i][0] + t * (pl[i + 1][0] - pl[i][0]), y: pl[i][1] + t * (pl[i + 1][1] - pl[i][1]) }); break; }
+          if (acc + L >= s) {
+            const t = (s - acc) / (L || 1);
+            pts.push({ x: pl[i][0] + t * (pl[i + 1][0] - pl[i][0]), y: pl[i][1] + t * (pl[i + 1][1] - pl[i][1]), z: pl[i][2] + t * (pl[i + 1][2] - pl[i][2]) });
+            break;
+          }
           acc += L;
         }
         break;
@@ -182,5 +187,9 @@ function syntheticHorizon(cam, blockId, n = 8) {
     }
   }
   const W = 768, H = 512;
-  return pts.length >= 3 && pts.every(p => p.x > 4 && p.x < W - 4 && p.y > 4 && p.y < H - 4) ? pts : null;
+  const tris = sceneTriangles(blockId);   // every other block
+  const o = [cam.ext.X, cam.ext.Y, cam.ext.Z];
+  const seen = pts.filter(p => p.x > 4 && p.x < W - 4 && p.y > 4 && p.y < H - 4 &&
+    !segBlocked(o, Vec3.add(o, Vec3.scale(pixelRayWorld(cam, p.x, p.y), p.z)), tris, 0.01));
+  return seen.length >= 4 ? seen.map(p => ({ x: p.x, y: p.y })) : null;
 }

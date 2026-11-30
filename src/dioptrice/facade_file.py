@@ -106,7 +106,7 @@ def world_edges(project: Mapping[str, Any]) -> dict[str, list[list[list[float]]]
     return out
 
 
-def to_payload(project: Mapping[str, Any], *, seed_cameras: bool = True) -> dict[str, Any]:
+def to_payload(project: Mapping[str, Any], *, seed_cameras: bool | str = "auto") -> dict[str, Any]:
     """Build the ``studio_bridge`` payload from a project (sizes default to 768 x 512)."""
     cams = []
     for c in project["cameras"]:
@@ -120,7 +120,7 @@ def to_payload(project: Mapping[str, Any], *, seed_cameras: bool = True) -> dict
     }
 
 
-def solve_facade(project: Mapping[str, Any], *, seed_cameras: bool = True) -> dict[str, Any]:
+def solve_facade(project: Mapping[str, Any], *, seed_cameras: bool | str = "auto") -> dict[str, Any]:
     """Solve a project with the Python solver; returns the ``studio_bridge`` report."""
     return sb.solve_studio_project(to_payload(project, seed_cameras=seed_cameras))
 

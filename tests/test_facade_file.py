@@ -61,7 +61,8 @@ def test_cli_solves_a_facade_file_and_writes_the_solved_project():
         assert cli.main(["facade", "solve", str(src), "-o", str(dst), "--report", str(rep)]) == 0
         solved = facade_file.load_facade(dst)
         report = json.loads(rep.read_text(encoding="utf-8"))
-    assert report["n_links"] > 250 and report["symbols"]["dome_r"]["status"] == "determined"
+    # the demo now marks only the visible part of each edge (152 links, was 298 with hidden edges)
+    assert report["n_links"] > 120 and report["symbols"]["dome_r"]["status"] == "determined"
     for name, s in solved["symbols"].items():
         t = d["truth"][name]["value"]
         if s.get("isConst"):

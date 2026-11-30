@@ -260,8 +260,66 @@ function autoMaskTrees(cam, silent = false) {
   }
 }
 
+// ---- Occlusion: a real photograph shows only the visible part of an edge ----------------
+function sceneTriangles(excludeBlockId) {
+  const tris = [];
+  Object.values(SolvedBlocks).forEach(sb => {
+    if (!sb.visible || sb.block.type === 'ground_plane' || sb.block.id === excludeBlockId) return;
+    sb.localGeom.faces.forEach(([i, j, k]) => tris.push([sb.worldVerts[i], sb.worldVerts[j], sb.worldVerts[k]]));
+  });
+  return tris;
+}
+
+// True when a triangle crosses the segment origin -> target clearly before the target (Moller-Trumbore).
+function segBlocked(o, tg, tris, tol = 1e-3) {
+  const dx = tg[0] - o[0], dy = tg[1] - o[1], dz = tg[2] - o[2];
+  for (let n = 0; n < tris.length; n++) {
+    const a = tris[n][0], b = tris[n][1], c = tris[n][2];
+    const e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2], e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
+    const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+    const det = e1x * px + e1y * py + e1z * pz;
+    if (Math.abs(det) < 1e-12) continue;
+    const inv = 1 / det, tx = o[0] - a[0], ty = o[1] - a[1], tz = o[2] - a[2];
+    const u = (tx * px + ty * py + tz * pz) * inv;
+    if (u < 0 || u > 1) continue;
+    const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+    const v = (dx * qx + dy * qy + dz * qz) * inv;
+    if (v < 0 || u + v > 1) continue;
+    const t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+    if (t > 1e-6 && t < 1 - tol) return true;
+  }
+  return false;
+}
+
+// World direction (z-depth normalised to 1) of the viewing ray through image pixel (x, y).
+function pixelRayWorld(cam, x, y) {
+  const i = cam.intr, dc = [(x - i.u0) / i.f, -(y - i.v0) / (i.f * (i.a || 1)), -1];
+  const M = getCameraWorldMatrix(cam), o = Mat4.transformPoint(M, [0, 0, 0]);
+  return Vec3.sub(Mat4.transformPoint(M, dc), o);
+}
+
+// Longest part of the 3D segment that is in front of the camera, in frame and not hidden. Pixel endpoints or null.
+function visibleEdgeRun(cam, P0, P1, tris, n = 40, margin = 6) {
+  const o = [cam.ext.X, cam.ext.Y, cam.ext.Z], W = 768, H = 512;
+  const ok = [], uv = [];
+  for (let i = 0; i < n; i++) {
+    const s = i / (n - 1), P = [P0[0] + s * (P1[0] - P0[0]), P0[1] + s * (P1[1] - P0[1]), P0[2] + s * (P1[2] - P0[2])];
+    const q = projectPointToCamera(cam, P, false);
+    uv.push(q);
+    ok.push(!!q && q[0] > margin && q[0] < W - margin && q[1] > margin && q[1] < H - margin && !segBlocked(o, P, tris));
+  }
+  let best = 0, bestStart = -1, start = -1;
+  for (let i = 0; i <= n; i++) {
+    if (i < n && ok[i]) { if (start < 0) start = i; }
+    else if (start >= 0) { if (i - start > best) { best = i - start; bestStart = start; } start = -1; }
+  }
+  if (best < 3) return null;
+  return [uv[bestStart], uv[bestStart + best - 1]];
+}
+
 function populateDefaultCorrespondences() {
   solveModelHierarchy();
+  const tris = sceneTriangles(null);
   const keyBlocks = ['main', 'roof', 'bay_front', 'tower', 'west_wing', 'spire'];
   State.cameras.forEach(cam => {
     cam.features = [];
@@ -270,14 +328,11 @@ function populateDefaultCorrespondences() {
       if (!sb) return;
       sb.localGeom.edges.forEach(([i0, i1], eIdx) => {
         if (eIdx % 2 !== 0 && bid !== 'main') return;
-        const p0 = projectPointToCamera(cam, sb.worldVerts[i0], false);
-        const p1 = projectPointToCamera(cam, sb.worldVerts[i1], false);
-        if (!p0 || !p1) return;
-        if (p0[0] < 18 || p0[0] > 750 || p0[1] < 18 || p0[1] > 494 || p1[0] < 18 || p1[0] > 750 || p1[1] < 18 || p1[1] > 494) return;
-        if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 14) return;
+        const run = visibleEdgeRun(cam, sb.worldVerts[i0], sb.worldVerts[i1], tris);
+        if (!run || Math.hypot(run[1][0] - run[0][0], run[1][1] - run[0][1]) < 30) return;
         cam.features.push({
           id: State.nextFeatureId++,
-          x1: p0[0], y1: p0[1], x2: p1[0], y2: p1[1],
+          x1: run[0][0], y1: run[0][1], x2: run[1][0], y2: run[1][1],
           corr: { blockId: bid, edgeIndex: eIdx }
         });
       });

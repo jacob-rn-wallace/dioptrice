@@ -100,7 +100,9 @@ def _build(seed: int, n_cameras: int = 6, noise_px: float = 0.8, with_limbs: boo
     ed = {model.feature_id("S", pn, ek): seg for (pn, ek), seg in model.model_edges(spec, truth).items()}
     cloud = np.vstack([np.array([s[0] for s in ed.values()]), [[0.0, 45.0 + 140.0 + 75.0, 0.0]]])
     cams = synthetic.make_random_cameras(cloud, n_cameras=n_cameras, seed=seed, focal_range=(1500.0, 2600.0), pp_frac=0.03)
-    obs = synthetic.observe_scene(cams, {}, ed, noise_px=noise_px, seed=seed + 1)
+    obs = synthetic.observe_scene(
+        cams, {}, ed, noise_px=noise_px, seed=seed + 1, occluders=synthetic.scene_triangles(spec, truth)
+    )  # only visible edge parts
     rng = np.random.default_rng(seed + 2)
     n_limb = 0
     if with_limbs:
@@ -112,7 +114,13 @@ def _build(seed: int, n_cameras: int = 6, noise_px: float = 0.8, with_limbs: boo
                     continue
                 hull = ConvexHull(uv)
                 v = uv[hull.vertices]
-                pick = synthetic.outline_clicks(v, 10) + rng.normal(0.0, noise_px, size=(10, 2))
+                pick, zp = synthetic.outline_clicks(v, 10, z[hull.vertices])
+                # clicks hidden behind another solid cannot be made (a solid does not hide its own outline)
+                keep = synthetic.visible_clicks(cam, pick, synthetic.scene_triangles(spec, truth, exclude=(pn[0],)), zp)
+                pick = pick[keep]
+                if len(pick) < 5:
+                    continue
+                pick = pick + rng.normal(0.0, noise_px, size=pick.shape)
                 if np.any(pick[:, 0] < 0) or np.any(pick[:, 0] >= cam.width) or np.any(pick[:, 1] < 0) or np.any(pick[:, 1] >= cam.height):
                     continue
                 lid = model.feature_id("S", pn[0], model.LIMB_FEATURE)
@@ -129,14 +137,11 @@ def test_cylinder_and_cone_dimensions_are_recovered_from_outline_points_only():
     assert n_limb >= 8
     res = bundle.solve_model_bundle(spec, mfs)
     assert res.limb_rms_px2000 is not None and res.limb_rms_px2000 < 3.0
-    bad = []
-    for sym in spec.free_symbols():
-        c = synthetic.compare_scalar(
-            res.dims[sym], truth[sym], abs_tol=0.04 * truth[sym] + 2.0, sd=res.sd.get(sym), max_sigmas=4.0
-        )
-        if not c["ok"]:
-            bad.append((sym, res.dims[sym], truth[sym], res.sd.get(sym)))
-    assert not bad, f"outside tolerance: {bad}"
+    syms = spec.free_symbols()
+    assert not synthetic.calibration_problems(res, truth, syms), synthetic.calibration_problems(res, truth, syms)
+    for sym in ("cr", "ch", "kh"):  # the outline-only solids must be determined, not merely flagged
+        assert sym not in synthetic.flagged_symbols(res, [sym]), sym
+        assert abs(res.dims[sym] - truth[sym]) < 0.04 * truth[sym] + 2.0, (sym, res.dims[sym], truth[sym])
 
 
 def test_round_solid_without_outline_marks_is_reported_undetermined():

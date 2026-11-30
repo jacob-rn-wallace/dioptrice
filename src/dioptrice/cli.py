@@ -421,7 +421,8 @@ def _cmd_facade(args: argparse.Namespace) -> int:
         print(f"Wrote model.json, studio-marks/ ({len(summary['photographs'])} photographs) and "
               f"studio-export.json to {args.out_dir} (working scale x{summary['working_scale']:g})")
         return 0
-    report = facade_file.solve_facade(project, seed_cameras=not args.no_seed)
+    start = {"auto": "auto", "scratch": False, "seeded": True}[args.start]
+    report = facade_file.solve_facade(project, seed_cameras=start)
     print(f"Solved {report['n_links']} edge links and {report['n_horizons']} horizons; "
           f"rms {report['overall_rms_px2000']:.2f} px (2000 px scale)")
     for name, s in report["symbols"].items():
@@ -523,7 +524,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fs.add_argument("file")
     p_fs.add_argument("-o", "--out", default=None, help="write the solved project to this .facade file")
     p_fs.add_argument("--report", default=None, help="write the full report as JSON")
-    p_fs.add_argument("--no-seed", action="store_true", help="estimate cameras from scratch, ignoring stored poses")
+    p_fs.add_argument(
+        "--start", choices=("auto", "scratch", "seeded"), default="auto",
+        help="camera start: both and keep the better fit (default), from scratch, or from the stored poses",
+    )
     p_fs.set_defaults(func=_cmd_facade)
     p_fe = fsub.add_parser("export", help="Write model.json and mark files for the library's own tools")
     p_fe.add_argument("file")
