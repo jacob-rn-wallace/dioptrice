@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Dioptrice Studio</title>
+<link rel="stylesheet" href="css/tokens.css" />
+<link rel="stylesheet" href="css/studio.css" />
+</head>
+<body>
+<div id="app">
+  <!-- =====================================================================
+       1. TOP COMMAND BAR (44px)
+       ===================================================================== -->
+  <header id="topbar">
+    <div class="brand-group">
+      <button class="btn btn-icon" id="btn-toggle-outliner" title="Toggle Hierarchy Outliner">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+      </button>
+      <div class="brand-logo">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="2.2" stroke-linejoin="round">
+          <polygon points="12 2 22 7.5 22 16.5 12 22 2 16.5 2 7.5 12 2"></polygon>
+          <polyline points="2 7.5 12 13 22 7.5"></polyline>
+          <line x1="12" y1="22" x2="12" y2="13"></line>
+        </svg>
+        <span>DIOPTRICE</span>
+      </div>
+      <span class="brand-badge">Studio</span>
+      <span class="stage-badge">Alpha</span>
+    </div>
+
+    <div class="topbar-center">
+      <div class="segmented-ctrl" role="tablist" aria-label="Viewport Layout">
+        <button class="seg-btn active" data-layout="split">Split</button>
+        <button class="seg-btn" data-layout="3d">3D Only</button>
+        <button class="seg-btn" data-layout="2d">2D Only</button>
+      </div>
+      <button class="live-pill" id="btn-live-solver" title="Live Background Levenberg-Marquardt Solver">
+        <span class="live-dot"></span><span>Live Solver</span>
+      </button>
+      <button class="btn btn-primary" id="btn-quick-solve" title="Run Full 3-Stage Photogrammetric Solve">Quick Solve</button>
+      <button class="btn btn-icon" id="btn-undo" title="Undo (Ctrl+Z)" disabled>↶</button>
+      <button class="btn btn-icon" id="btn-redo" title="Redo (Ctrl+Y)" disabled>↷</button>
+      <div class="rms-pill mono" id="global-rms-pill" title="Global Line-Segment Reprojection Error (Thesis Eq. 5.4)">
+        <span class="rms-dot"></span>
+        <span id="global-rms-text">RMS: 0.00 px · 0 links</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button class="btn" id="btn-new-project" title="Start a New Project from Scratch">New</button>
+      <button class="btn" id="btn-open-stereo" title="Open 4-Panel Model-Based Stereo Lab (Ch. 7)">Stereo Lab</button>
+      <button class="btn btn-primary" id="btn-import-photo" title="Import Photo (PNG/JPG) or Load .facade Project">Load / Import</button>
+      <button class="btn" id="btn-save-project" title="Save .facade Project File">Save .facade</button>
+      <div class="topbar-menu-wrap">
+        <button class="btn" id="btn-export-menu">Export ▾</button>
+        <div class="dropdown-menu" id="export-dropdown">
+          <button class="dropdown-item" id="btn-export-gltf">glTF 2.0 (.gltf)</button>
+          <button class="dropdown-item" id="btn-export-obj">Wavefront OBJ (.obj)</button>
+          <button class="dropdown-item" id="btn-export-vrml">VRML 2.0 (.wrl)</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- =====================================================================
+       MIDDLE WORKSPACE (Outliner | Split Viewport | Context Inspector)
+       ===================================================================== -->
+  <div id="workspace">
+    <!-- 2. Left Panel: Hierarchy Outliner -->
+    <aside id="outliner-panel">
+      <div class="panel-header">
+        <span class="panel-title">Hierarchy Outliner</span>
+        <div class="panel-header-actions">
+          <button class="btn btn-sm" id="btn-add-block">+ Add</button>
+          <button class="btn btn-icon btn-danger" id="btn-del-block" title="Delete Selected Block">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+          </button>
+          <div class="dropdown-menu" id="add-block-menu">
+            <button class="dropdown-item" data-add-type="box">Box Primitive</button>
+            <button class="dropdown-item" data-add-type="wedge">Wedge (Gable Roof)</button>
+            <button class="dropdown-item" data-add-type="bay">Bay Prism (5-Sided)</button>
+            <button class="dropdown-item" data-add-type="pyramid">Pyramid / Spire</button>
+            <button class="dropdown-item" data-add-type="dome">Dome (Hemisphere)</button>
+          </div>
+        </div>
+      </div>
+      <div id="outliner-tree"></div>
+    </aside>
+
+    <!-- 3. Center Split Viewport -->
+    <main id="split-viewport">
+      <!-- 3A. 3D World Viewer -->
+      <section id="pane-3d" class="viewport-pane">
+        <canvas id="canvas-3d"></canvas>
+
+        <div class="hud-pill" id="hud-3d-top">
+          <button class="hud-btn active" id="btn-3d-solid">Solid</button>
+          <button class="hud-btn" id="btn-3d-wire" title="Wireframe Mode (W)">Wire (W)</button>
+          <button class="hud-btn" id="btn-3d-vdtm" title="Real-Time View-Dependent Texture Mapping (T)">VDTM (T)</button>
+          <span class="hud-div"></span>
+          <button class="hud-btn" id="btn-3d-mate" title="CAD Mate / Constrain Mode — Click Points, Edges &amp; Faces (M)">Mate (M)</button>
+          <span class="hud-div"></span>
+          <button class="hud-btn active-cyan" id="btn-3d-pip">PiP</button>
+          <button class="hud-btn" id="btn-3d-orbit">360° Orbit</button>
+          <button class="hud-btn" id="btn-3d-reset">Reset</button>
+        </div>
+
+        <div id="hud-3d-hover" class="mono"></div>
+
+        <div class="hud-pill" id="hud-3d-mate">
+          <span class="mate-chip a mono" id="mate-chip-a">A: Pick point, edge, or face</span>
+          <span style="color:var(--text-muted);font-size:11px;">↔</span>
+          <span class="mate-chip b mono" id="mate-chip-b">B: Pick 2nd entity</span>
+          <span class="hud-div"></span>
+          <div id="mate-actions" style="display:inline-flex;align-items:center;gap:3px;flex-wrap:wrap;"></div>
+          <button class="hud-btn" id="btn-mate-clear" title="Clear Selection (Esc)" style="color:#fda4af;">✕</button>
+        </div>
+
+        <div id="pip-box">
+          <canvas id="pip-canvas"></canvas>
+          <div class="pip-label mono" id="pip-label">Demo-01_SW.png</div>
+        </div>
+
+        <div class="hud-pill mono" id="hud-3d-telemetry">
+          Demo-01_SW.png · (-4.35, 1.35, 4.25)
+        </div>
+      </section>
+
+      <div id="viewport-splitter" title="Drag to Resize Viewports"></div>
+
+      <!-- 3B. 2D Photo Viewer -->
+      <section id="pane-2d" class="viewport-pane">
+        <canvas id="canvas-2d"></canvas>
+
+        <!-- Floating Top-Center Tool Pill Bar -->
+        <div class="hud-pill" id="hud-2d-tools">
+          <button class="hud-btn active" data-tool="select" title="Select / Drag Endpoints / Shift+Click to Link (V)">Select (V)</button>
+          <button class="hud-btn" data-tool="edge" title="Draw Edge Segment (E)">Edge (E)</button>
+          <button class="hud-btn" data-tool="point" title="Mark Feature Point (P)">Pt (P)</button>
+          <button class="hud-btn" data-tool="mask" title="Soft Feathered Alpha Mask Brush (B)">Mask (B)</button>
+          <button class="hud-btn" data-tool="eraser" title="Soft Mask Eraser (X)">Erase (X)</button>
+          <button class="hud-btn" data-tool="pan" title="Pan / Zoom (Z)">Pan (Z)</button>
+          <button class="hud-btn active-cyan" id="btn-2d-automask" title="One-Click Auto-Mask Foreground Trees (This View)">✦ Trees</button>
+          <div id="hud-2d-brush">
+            <span class="hud-div"></span>
+            <span style="font-size:10px;color:var(--text-muted);padding-left:2px;">Sz</span>
+            <button class="hud-btn mono" id="btn-brush-dec">−</button>
+            <span class="mono" id="lbl-brush-sz" style="font-size:10px;color:var(--text-primary);padding:0 2px;">20</span>
+            <button class="hud-btn mono" id="btn-brush-inc">+</button>
+            <span style="font-size:10px;color:var(--text-muted);padding-left:4px;">Fth</span>
+            <input type="range" id="hud-brush-feather" min="0" max="100" value="60" style="width:48px;accent-color:var(--cyan-bright);cursor:pointer;" title="Brush Feather (0–100%)" />
+            <span class="mono" id="lbl-brush-fth" style="font-size:9.5px;color:var(--cyan-bright);min-width:26px;">60%</span>
+          </div>
+          <span class="hud-div"></span>
+          <button class="hud-btn active-cyan" id="btn-2d-snap" title="Sobel Gradient Sub-Pixel Snap (G)">Snap (G)</button>
+          <button class="hud-btn active-cyan" id="btn-2d-reproj">Reproj</button>
+          <button class="hud-btn active-emerald" id="btn-2d-heatmap">Heatmap</button>
+        </div>
+
+        <!-- Floating Context Action Bar for Selected 2D Edge -->
+        <div class="hud-pill" id="hud-2d-context">
+          <span class="mono" id="ctx-edge-label" style="font-size:10.5px;color:var(--cyan-bright);padding:0 6px;">Edge #1</span>
+          <button class="hud-btn active" id="ctx-btn-link">Link to 3D Edge</button>
+          <button class="hud-btn" id="ctx-btn-locate">Locate 3D Edge</button>
+          <button class="hud-btn" id="ctx-btn-unlink">Unlink</button>
+          <button class="hud-btn" id="ctx-btn-delete" style="color:#fda4af;">Delete</button>
+        </div>
+
+        <!-- Bottom-Right Live Pixel Telemetry HUD -->
+        <div class="hud-pill mono" id="hud-2d-pixel">
+          <span id="px-xy">X 384.0 Y 256.0</span>
+          <span class="hud-div"></span>
+          <span class="pixel-swatch" id="px-swatch"></span>
+          <span id="px-rgb">RGB 170,164,148</span>
+          <span class="hud-div"></span>
+          <span id="px-lum">L 0.65</span>
+          <span class="hud-div"></span>
+          <span id="px-mask" style="color:#e879f9;">Mask 0%</span>
+          <span class="hud-div"></span>
+          <span id="px-zoom">100%</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- 4. Right Panel: Context Inspector (300px) -->
+    <aside id="inspector-panel">
+      <div class="inspector-tabs">
+        <button class="tab-btn active" data-tab="block">Block</button>
+        <button class="tab-btn" data-tab="camera">Camera</button>
+        <button class="tab-btn" data-tab="edges">Edges</button>
+        <button class="tab-btn" data-tab="solver">Solver</button>
+        <button class="tab-btn" data-tab="vdtm">VDTM</button>
+      </div>
+
+      <div class="inspector-body">
+        <!-- BLOCK TAB -->
+        <div class="tab-pane active" id="tab-block">
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Block Identity</span>
+              <span class="type-pill" id="insp-blk-type">BAY</span>
+            </div>
+            <div class="field-row">
+              <span class="field-label">Name</span>
+              <input type="text" class="input" id="insp-blk-name" style="width:176px;font-weight:600;" />
+            </div>
+            <div class="field-row">
+              <span class="field-label">Parent</span>
+              <select class="input" id="insp-blk-parent" style="width:176px;"></select>
+            </div>
+            <div id="insp-children-wrap" style="display:flex;flex-direction:column;gap:4px;">
+              <span class="field-label" style="font-size:10px;">Children</span>
+              <div class="children-chips" id="insp-children-chips"></div>
+            </div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Visual Symbol Pills</span>
+              <span class="mono" style="color:var(--text-muted);font-size:9.5px;">Hover to highlight</span>
+            </div>
+            <div id="insp-params-list" style="display:flex;flex-direction:column;gap:7px;"></div>
+            <datalist id="symbol-datalist"></datalist>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Spatial Relation to Parent</span>
+              <button class="hud-btn active-cyan" id="insp-axis-aligned" style="padding:2px 7px;font-size:10px;">Axis-Aligned</button>
+            </div>
+            <div id="insp-relations-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+            <div class="constraint-row" id="insp-twirl-row" style="margin-top:2px;padding-top:6px;border-top:1px solid var(--border);">
+              <button class="axis-chip" id="insp-twirl-toggle" style="width:48px;font-size:10px;">Twirl</button>
+              <button class="axis-chip" id="insp-twirl-axis" style="width:24px;">Y</button>
+              <input type="text" class="input input-mono" id="insp-twirl-angle" style="flex:1;height:23px;" value="0.0" />
+              <button class="lock-toggle" id="insp-twirl-lock" title="Lock Twirl Angle">
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- CAMERA TAB -->
+        <div class="tab-pane" id="tab-camera">
+          <div class="sec-card">
+            <div class="sec-head">
+              <span id="insp-cam-name" class="mono" style="color:var(--cyan-bright);">Demo-01_SW.png</span>
+              <span class="mono" id="insp-cam-res" style="color:var(--text-muted);font-size:10px;">768×512</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn btn-sm" id="btn-cam-nudge" style="flex:1;border-color:rgba(245,158,11,0.5);color:#fcd34d;">Nudge Pose (+2°)</button>
+              <button class="btn btn-sm" id="btn-cam-reset" style="flex:1;">Reset Camera</button>
+            </div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Extrinsic Pose</span>
+              <span style="font-size:9.5px;color:var(--text-muted);">Lock = Constant</span>
+            </div>
+            <div class="cam-grid" id="cam-extrinsic-grid"></div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Intrinsic &amp; Radial Distortion</span>
+            </div>
+            <div class="cam-grid" id="cam-intrinsic-grid"></div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-secondary);cursor:pointer;margin-top:2px;">
+              <input type="checkbox" id="cam-apply-dist" /> Apply Distortion to Reproj
+            </label>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Smart Obstruction Masking</span>
+              <span class="mask-pct-pill" id="cam-mask-pct">0.0%</span>
+            </div>
+            <div class="solver-grid-2">
+              <button class="btn btn-sm btn-primary" id="btn-mask-auto-one">Auto-Mask Trees</button>
+              <button class="btn btn-sm" id="btn-mask-auto-all">Auto-Mask All</button>
+            </div>
+            <div class="slider-row">
+              <span>Opacity</span>
+              <input type="range" id="mask-opacity-slider" min="10" max="100" value="58" />
+              <span class="mono" id="mask-opacity-val" style="min-width:30px;text-align:right;">58%</span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <label style="display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--text-secondary);cursor:pointer;">
+                <input type="checkbox" id="mask-legacy-blue" /> Legacy Blue Key
+              </label>
+              <button class="btn btn-sm btn-danger" id="btn-mask-clear">Clear Mask</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- EDGES TAB -->
+        <div class="tab-pane" id="tab-edges">
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Photo Correspondences</span>
+              <span class="mono" id="edges-cam-lbl" style="color:var(--cyan-bright);font-size:10px;">Demo-01_SW.png</span>
+            </div>
+            <div class="edges-summary">
+              <div class="stat-box"><div class="stat-val mono" id="stat-total-edges">0</div><div class="stat-lbl">Marked</div></div>
+              <div class="stat-box"><div class="stat-val mono" id="stat-linked-edges">0</div><div class="stat-lbl">Linked</div></div>
+              <div class="stat-box"><div class="stat-val mono" id="stat-photo-rms">0.00</div><div class="stat-lbl">RMS px</div></div>
+            </div>
+          </div>
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Edge List (Eq. 5.4 Error)</span>
+              <span style="font-size:9.5px;color:var(--text-muted);">Click to inspect</span>
+            </div>
+            <div class="edge-list" id="insp-edges-list"></div>
+          </div>
+        </div>
+
+        <!-- SOLVER TAB (Stage 3 — 3-Stage Photogrammetric Reconstruction) -->
+        <div class="tab-pane" id="tab-solver">
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Solver Telemetry (Sec. 5.4)</span>
+              <label style="display:flex;align-items:center;gap:4px;font-size:10px;color:#6ee7b7;cursor:pointer;text-transform:none;letter-spacing:0;">
+                <input type="checkbox" id="chk-live-solver" /> Live LM
+              </label>
+            </div>
+            <div class="edges-summary">
+              <div class="stat-box"><div class="stat-val mono" id="solver-free-params">0</div><div class="stat-lbl">Free Vars</div></div>
+              <div class="stat-box"><div class="stat-val mono" id="solver-corr-cnt">0</div><div class="stat-lbl">Links</div></div>
+              <div class="stat-box"><div class="stat-val mono" id="solver-rms-val">0.00</div><div class="stat-lbl">RMS px</div></div>
+            </div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head"><span>3-Stage Pipeline</span></div>
+            <button class="btn btn-primary" id="btn-solve-full" style="width:100%;padding:6px 10px;">Full 3-Stage Solve (O1 → O2 → LM)</button>
+            <div class="solver-grid-2">
+              <button class="btn btn-sm" id="btn-solve-s1">Stage 1: Rot (O1)</button>
+              <button class="btn btn-sm" id="btn-solve-s2">Stage 2: Lin (O2)</button>
+              <button class="btn btn-sm" id="btn-solve-s3">Stage 3: LM Only</button>
+              <button class="btn btn-sm" id="btn-solve-subtree">Solve Subtree</button>
+            </div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head"><span>Perturbation &amp; Ground Truth</span></div>
+            <button class="btn btn-sm" id="btn-perturb-all" style="width:100%;border-color:rgba(245,158,11,0.5);color:#fcd34d;">Perturb Model &amp; Cameras (±20%, ±10°)</button>
+            <div class="solver-grid-2">
+              <button class="btn btn-sm" id="btn-perturb-cams">Perturb Cams</button>
+              <button class="btn btn-sm" id="btn-reset-gt">Reset Truth</button>
+            </div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Convergence Sparkline</span>
+              <span class="mono" id="spark-iter-lbl" style="font-size:9.5px;color:var(--text-muted);">Iter: 0</span>
+            </div>
+            <div class="solver-spark-wrap">
+              <canvas id="solver-sparkline" width="256" height="84"></canvas>
+              <div style="display:flex;justify-content:space-between;font-size:9.5px;color:var(--text-muted);" class="mono">
+                <span id="spark-init-lbl">Init: 0.00 px</span>
+                <span id="spark-curr-lbl">Curr: 0.00 px</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Solver Log</span>
+              <button class="btn btn-sm" id="btn-clear-log" style="padding:1px 6px;font-size:9.5px;">Clear</button>
+            </div>
+            <div id="solver-log" class="mono"></div>
+          </div>
+        </div>
+
+        <!-- VDTM TAB (Stage 4 — Live VDTM Renderer & Model-Based Stereo Lab) -->
+        <div class="tab-pane" id="tab-vdtm">
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>VDTM Renderer (Ch. 6)</span>
+              <span class="type-pill" id="vdtm-mode-badge" style="background:var(--cyan-soft);color:var(--cyan-bright);border-color:rgba(6,182,212,0.4);">STANDBY</span>
+            </div>
+            <button class="btn btn-primary" id="btn-vdtm-toggle" style="width:100%;padding:6px 10px;">Enable Live VDTM Viewport</button>
+            <div class="solver-grid-2">
+              <button class="btn btn-sm" id="btn-vdtm-fly">360° Fly-Around</button>
+              <button class="btn btn-sm" id="btn-vdtm-snap">Snapshot PNG</button>
+            </div>
+            <label class="chk-row"><input type="checkbox" id="vdtm-use-masks" checked /> Use Feathered Alpha Masks (Trees)</label>
+            <label class="chk-row"><input type="checkbox" id="vdtm-hole-fill" checked /> Hole Filling (Sec. 6.5.3 Spackle)</label>
+            <label class="chk-row"><input type="checkbox" id="vdtm-feather" checked /> Border Feathering (Sec. 6.5.1)</label>
+            <div class="field-row" style="margin-top:2px;">
+              <span class="field-label">Resolution</span>
+              <select class="input" id="vdtm-quality" style="width:152px;">
+                <option value="auto" selected>Auto (Crisp on Idle)</option>
+                <option value="fast">Fast Interactive (2×)</option>
+                <option value="full">Full Native (1×)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Obstruction Mask Coverage</span>
+              <button class="btn btn-sm" id="btn-vdtm-automask-all" style="padding:2px 6px;font-size:9.5px;">Mask All</button>
+            </div>
+            <div id="vdtm-mask-summary"></div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-head">
+              <span>Model-Based Stereo (Ch. 7)</span>
+              <span class="mono" style="font-size:9.5px;color:var(--text-muted);">Fig. 7.2</span>
+            </div>
+            <div style="font-size:10.5px;color:var(--text-secondary);line-height:1.45;">
+              Warp an offset photograph onto the recovered 3D model into the key camera's frame and compute a dense NCC disparity map.
+            </div>
+            <button class="btn" id="btn-vdtm-open-stereo" style="width:100%;border-color:rgba(6,182,212,0.5);color:var(--cyan-bright);">Open 4-Panel Stereo Lab</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- =====================================================================
+       5. BOTTOM PANEL — PHOTO FILMSTRIP (112px)
+       ===================================================================== -->
+  <footer id="filmstrip-panel" aria-label="Project Photo Filmstrip"></footer>
+
+  <!-- =====================================================================
+       6. MODEL-BASED STEREO LAB MODAL (Chapter 7 — Fig. 7.2)
+       ===================================================================== -->
+  <div id="stereo-modal-backdrop" aria-hidden="true">
+    <div class="stereo-modal">
+      <div class="stereo-modal-head">
+        <div class="stereo-modal-title">
+          <span class="type-pill" style="background:var(--cyan-soft);color:var(--cyan-bright);border-color:rgba(6,182,212,0.4);">Ch. 7</span>
+          <span>Model-Based Stereo Lab (Fig. 7.2)</span>
+        </div>
+        <button class="btn btn-sm" id="btn-close-stereo">✕ Close</button>
+      </div>
+      <div class="stereo-modal-controls">
+        <span class="field-label">Key</span>
+        <select id="stereo-key" class="input input-mono" style="width:142px;"></select>
+        <span class="field-label">Offset</span>
+        <select id="stereo-offset" class="input input-mono" style="width:142px;"></select>
+        <span class="field-label">Win</span>
+        <select id="stereo-win" class="input input-mono" style="width:62px;">
+          <option value="5">5×5</option>
+          <option value="7" selected>7×7</option>
+        </select>
+        <label class="chk-row"><input type="checkbox" id="stereo-smooth" checked /> Smooth</label>
+        <button class="btn btn-primary" id="btn-run-stereo" style="margin-left:auto;">Run Stereo</button>
+      </div>
+      <div class="stereo-grid">
+        <div class="stereo-card">
+          <canvas id="stereo-c-key" width="280" height="186"></canvas>
+          <div class="stereo-cap"><span>(a) Key Image</span><span class="mono" id="stereo-lbl-key" style="color:var(--cyan-bright);">—</span></div>
+        </div>
+        <div class="stereo-card">
+          <canvas id="stereo-c-warp" width="280" height="186"></canvas>
+          <div class="stereo-cap"><span>(b) Warped Offset Image</span><span class="mono" style="color:var(--text-muted);">Model-Projected</span></div>
+        </div>
+        <div class="stereo-card">
+          <canvas id="stereo-c-off" width="280" height="186"></canvas>
+          <div class="stereo-cap"><span>(c) Offset Image</span><span class="mono" id="stereo-lbl-off" style="color:var(--cyan-bright);">—</span></div>
+        </div>
+        <div class="stereo-card">
+          <canvas id="stereo-c-disp" width="280" height="186"></canvas>
+          <div class="stereo-cap"><span>(d) Computed Disparity Map</span><span class="mono" id="stereo-lbl-ms" style="color:#6ee7b7;">NCC</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 7. NEW PROJECT MODAL -->
+  <div id="new-modal-backdrop" aria-hidden="true">
+    <div class="new-modal">
+      <div class="stereo-modal-head">
+        <div class="stereo-modal-title">
+          <span class="type-pill">Project</span>
+          <span>Start New Project</span>
+        </div>
+        <button class="btn btn-sm" id="btn-close-new">✕</button>
+      </div>
+      <div class="new-modal-body">
+        <div>Choose how you would like to begin. Your current workspace will be saved to Undo history (<span class="mono">Ctrl+Z</span>).</div>
+        <div class="new-modal-actions">
+          <button class="btn btn-primary" id="btn-confirm-blank" style="padding:8px 12px;justify-content:space-between;">
+            <span>Blank Project (Start from Scratch)</span>
+            <span class="mono" style="font-size:10px;opacity:0.85;">0 photos · ground_plane</span>
+          </button>
+          <button class="btn" id="btn-confirm-demo" style="padding:8px 12px;justify-content:space-between;">
+            <span>Load Demo Pavilion</span>
+            <span class="mono" style="font-size:10px;color:var(--text-muted);">8 photos · 7 blocks</span>
+          </button>
+          <button class="btn" id="btn-cancel-new" style="padding:6px 12px;">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <input type="file" id="file-import" accept=".facade,.json,image/png,image/jpeg,image/webp" multiple style="display:none;" />
+  <div id="toast"></div>
+</div>
+
+<script src="js/01-math.js"></script>
+<script src="js/02-state.js"></script>
+<script src="js/03-blocks.js"></script>
+<script src="js/04-camera.js"></script>
+<script src="js/05-world3d.js"></script>
+<script src="js/06-photos.js"></script>
+<script src="js/07-viewer2d.js"></script>
+<script src="js/08-solver.js"></script>
+<script src="js/09-cad-mate.js"></script>
+<script src="js/10-inspector.js"></script>
+<script src="js/11-export.js"></script>
+<script src="js/12-project.js"></script>
+<script src="js/13-events.js"></script>
+<script src="js/14-boot.js"></script>
+</body>
+</html>

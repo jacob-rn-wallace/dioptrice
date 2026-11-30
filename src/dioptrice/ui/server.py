@@ -38,6 +38,17 @@ from dioptrice.marks import MarkError, MarkFile
 from dioptrice.model import ModelError, ModelSpec
 from dioptrice.refobj import ReferenceObject
 
+# Static files of the Dioptrice Studio front end (plain HTML, CSS and JS, no build step).
+STUDIO_DIR = Path(__file__).resolve().parent / "studio"
+_STUDIO_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".json": "application/json",
+}
+
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 _SKIP_IMAGE_DIRS = frozenset({"coverage-thumbs", "thumbs", "work", "renders"})
 _SAFE_BLOCK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
@@ -1156,6 +1167,20 @@ def create_workbench_server(
             if parsed.path in ("/", "/index.html"):
                 self._send(200, html_bytes, "text/html; charset=utf-8")
                 return
+            if parsed.path in ("/studio", "/studio/") or parsed.path.startswith("/studio/"):
+                rel = parsed.path[len("/studio/"):] or "index.html"
+                target = (STUDIO_DIR / rel).resolve()
+                ctype = _STUDIO_TYPES.get(target.suffix.lower())
+                try:
+                    target.relative_to(STUDIO_DIR.resolve())
+                    inside = True
+                except ValueError:
+                    inside = False
+                if not inside or ctype is None or not target.is_file():
+                    self._send_json(404, {"error": "not found"})
+                    return
+                self._send(200, target.read_bytes(), ctype)
+                return
             if parsed.path == "/api/project":
                 self._send_json(200, state.project_payload())
                 return
@@ -1322,6 +1347,7 @@ def serve_workbench(
     actual_port = server.server_address[1]
     url = f"http://{host}:{actual_port}/"
     print(f"Dioptrice workbench at {url} ; root {config.project_root}")
+    print(f"Dioptrice Studio (new interface, demo pavilion) at {url}studio/")
     if open_browser:
         webbrowser.open(url)
     try:

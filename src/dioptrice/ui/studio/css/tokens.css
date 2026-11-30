@@ -1,0 +1,42 @@
+/* =========================================================================
+   FAÇADE 2026 (Stage 2) — Modern Dark-Mode DCC Design System
+   100% self-contained CSS (zero external fonts, scripts, or CDN links).
+   ========================================================================= */
+:root {
+  --bg-canvas: #0b0d14;
+  --bg-base: #0f1117;
+  --bg-panel: #161922;
+  --bg-elevated: #1e222e;
+  --bg-hover: #262c3d;
+  --border: #2a3040;
+  --border-strong: #3c455c;
+
+  --text-primary: #e2e8f0;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --indigo: #6366f1;
+  --indigo-soft: rgba(99, 102, 241, 0.20);
+  --cyan: #06b6d4;
+  --cyan-bright: #22d3ee;
+  --cyan-soft: rgba(6, 182, 212, 0.16);
+  --emerald: #10b981;
+  --emerald-soft: rgba(16, 185, 129, 0.16);
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.16);
+  --rose: #f43f5e;
+  --rose-soft: rgba(244, 63, 94, 0.16);
+
+  --glass-bg: rgba(16, 20, 30, 0.84);
+  --glass-border: rgba(148, 163, 184, 0.2);
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}

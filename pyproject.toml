@@ -14,4 +14,4 @@ dioptrice = "dioptrice.cli:main"
 where = ["src"]
 [tool.setuptools.package-data]
 "dioptrice.marker" = ["template.html"]
-"dioptrice.ui" = ["workbench.html"]
+"dioptrice.ui" = ["workbench.html", "studio/*.html", "studio/css/*.css", "studio/js/*.js"]
