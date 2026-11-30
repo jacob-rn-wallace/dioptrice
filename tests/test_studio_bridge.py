@@ -239,3 +239,20 @@ def test_studio_backend_button_calls_the_server_and_renders_the_report():
     assert res["maxErrPct"] < 0.5, res  # determined dimensions recovered from the perturbed start
     assert abs(res["domeKept"] - 1.15) < 1e-9  # an undetermined symbol keeps the user's value
     assert res["undo"] == 1 and res["btnText"] == "Solve with uncertainties"
+
+
+def test_backend_solves_from_scratch_without_the_studio_camera_poses():
+    """Regression: yaw-only starting rotations used to trap the initial estimate in local minima."""
+    data = _studio_payload()
+    if data is None:
+        return  # no browser available: skipped
+    payload = dict(data["payload"], seed_cameras=False)  # ignore the Studio's (perturbed) poses
+    rep = sb.solve_studio_project(payload)
+    assert rep["overall_rms_px2000"] < 0.5
+    truth = data["truthSyms"]
+    for name, s in rep["symbols"].items():
+        if s["status"] in ("determined", "weak"):
+            assert abs(s["value"] - truth[name]["value"]) < 0.01 * truth[name]["value"] + 0.005, name
+    tc = {c["id"]: c for c in data["truthCams"]}
+    assert all(abs(c["intr"]["f"] - tc[cid]["f"]) < 0.03 * tc[cid]["f"] for cid, c in rep["cameras"].items())
+    assert any("from scratch" in n for n in rep["notes"])

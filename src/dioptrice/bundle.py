@@ -983,9 +983,15 @@ def facade_initial_estimate(
 
         best_rv = np.zeros(3, dtype=float)
         best_cost = math.inf
-        # Try 4 symmetric yaw seeds to avoid local antipodal minima
-        for yaw in (0.0, math.pi / 2.0, math.pi, -math.pi / 2.0):
-            rv0 = np.array([0.0, yaw, 0.0], dtype=float)
+        # Yaw-only seeds get stuck in local minima for cameras that pitch or roll (the cost
+        # is 0 at the true rotation but 0.02 to 0.5 at those minima), so also try
+        # deterministic random rotations and stop as soon as the cost is numerically zero.
+        seed_rng = np.random.default_rng(0)
+        seeds = [np.array([0.0, yaw, 0.0]) for yaw in (0.0, math.pi / 2.0, math.pi, -math.pi / 2.0)]
+        seeds += [seed_rng.normal(size=3) * 1.5 for _ in range(40)]
+        for rv0 in seeds:
+            if best_cost < 1e-12 * len(pairs):
+                break
 
             def rot_res(rv: np.ndarray) -> np.ndarray:
                 R, _ = cv2.Rodrigues(rv)
