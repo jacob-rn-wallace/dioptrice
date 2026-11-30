@@ -185,6 +185,7 @@ class ModelBundleResult:
     point_rms_px2000: float | None
     edge_rms_px2000: float | None
     warnings: list[str] = field(default_factory=list)
+    limb_rms_px2000: float | None = None
 
 
 def _cam_vec_from_estimate(est: CameraPoseEstimate | CameraResult) -> np.ndarray:
@@ -284,6 +285,66 @@ def _group_mark_files(
             key = marks.scoped_feature_id(mf.feature_set, eid) if qualify_ids else eid
             e_map[key] = em.endpoints()
     return sizes, pts_obs, edge_obs, by_photo
+
+
+def _collect_limb_obs(
+    mark_files: Sequence[MarkFile],
+    skip_photos: set[str],
+    limb_lookup: Mapping[str, tuple[str, str]],
+    *,
+    qualify_ids: bool = False,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Gather dome horizon marks per photograph.
+
+    A horizon is stored as an edge-kind mark (``points`` list of 3 or more
+    clicks) whose id is the dome's ``<INSTANCE>_<PRIMITIVE>_limb`` feature id.
+    Unlike straight edges, all clicked points are kept (not line-fitted).
+    """
+    out: dict[str, dict[str, np.ndarray]] = {}
+    for mf in mark_files:
+        if mf.photo_id in skip_photos:
+            continue
+        for eid, em in mf.edges.items():
+            key = marks.scoped_feature_id(mf.feature_set, eid) if qualify_ids else eid
+            if key in limb_lookup:
+                out.setdefault(mf.photo_id, {})[key] = np.asarray(em.points, dtype=float)
+    return out
+
+
+def dome_limb_residual(
+    R: np.ndarray,
+    t: np.ndarray,
+    f_px: float,
+    cx: float,
+    cy: float,
+    centre_world: np.ndarray,
+    radius: float,
+    xy: np.ndarray,
+) -> float:
+    """Signed pixel distance of a marked horizon point from a sphere's silhouette.
+
+    The silhouette of a sphere of ``radius`` centred at ``S`` (camera frame,
+    distance ``D``) is the cone of rays making angle ``asin(radius / D)`` with
+    the direction to ``S``. For a clicked pixel with ray ``d`` the residual is
+    ``(angle(d, S) - asin(radius / D)) * f / cos(alpha)^2`` pixels, where
+    ``alpha`` is the ray's angle from the optical axis (the exact local
+    angle-to-pixel scale). Positive means the click lies outside the
+    silhouette. A camera inside the sphere or a sphere behind it returns a
+    large penalty.
+    """
+    S = R @ np.asarray(centre_world, dtype=float) + np.asarray(t, dtype=float)
+    D = float(np.linalg.norm(S))
+    if S[2] <= 1.0 or D <= radius * 1.001:
+        return 1e3
+    d = np.array([(float(xy[0]) - cx) / f_px, (float(xy[1]) - cy) / f_px, 1.0])
+    nd = float(np.linalg.norm(d))
+    cross = (
+        d[1] * S[2] - d[2] * S[1],
+        d[2] * S[0] - d[0] * S[2],
+        d[0] * S[1] - d[1] * S[0],
+    )
+    phi = math.atan2(math.sqrt(cross[0] ** 2 + cross[1] ** 2 + cross[2] ** 2), float(d @ S))
+    return (phi - math.asin(radius / D)) * f_px * nd * nd
 
 
 def _seed_reference_cameras(
@@ -790,7 +851,11 @@ def facade_edge_residuals_rt(
     vn = float(np.linalg.norm(v))
     if vn > 1e-12:
         v = v / vn
-    m = R @ np.cross(v, np.asarray(line_point, dtype=float) - cam_centre)
+    w = np.asarray(line_point, dtype=float) - cam_centre
+    # explicit v x w (np.cross is several times slower for single 3-vectors)
+    m = R @ np.array(
+        [v[1] * w[2] - v[2] * w[1], v[2] * w[0] - v[0] * w[2], v[0] * w[1] - v[1] * w[0]]
+    )
     denom = float(math.hypot(float(m[0]), float(m[1])))
     if denom <= 1e-12:
         return (1e3, 1e3)
@@ -1016,31 +1081,53 @@ def facade_initial_estimate(
             d[sym] = float(math.exp(float(vec[3 * nC + j])))
         return ts, d
 
+    # Observation arrays built once so each residual evaluation is a few numpy operations.
+    s2_obs = [
+        (ci_, edge_map[eid], m0_cache[(pid, eid)])
+        for ci_, pid in enumerate(posed)
+        for eid in edge_obs[pid]
+        if (pid, eid) in m0_cache
+    ]
+    s2_cam = np.asarray([o[0] for o in s2_obs], dtype=int)
+    s2_m0 = np.asarray([o[2] for o in s2_obs], dtype=float).reshape(-1, 3)
+    s2_keys = [(o[1][1], o[1][2]) for o in s2_obs]
+    s2_Ri = np.asarray([poses[o[1][0]][0] for o in s2_obs], dtype=float).reshape(-1, 3, 3)
+    s2_ti = np.asarray([poses[o[1][0]][1] for o in s2_obs], dtype=float).reshape(-1, 3)
+    s2_Rj = np.asarray([R_init[posed[o[0]]] for o in s2_obs], dtype=float).reshape(-1, 3, 3)
+
     def step2_res(vec: np.ndarray) -> np.ndarray:
         ts, d = unpack_step2(vec)
         ed_local = model.model_edges(spec, d)
-        res: list[float] = []
-        for pid in posed:
-            Rj = R_init[pid]
-            tj = ts[pid]
-            for eid in edge_obs[pid]:
-                if (pid, eid) not in m0_cache:
-                    continue
-                m0 = m0_cache[(pid, eid)]
-                ins, pn, ek = edge_map[eid]
-                p0_m, p1_m = ed_local[(pn, ek)]
-                R_i, t_i = poses[ins]
-                P_w = R_i @ p0_m + t_i
-                Q_w = R_i @ p1_m + t_i
-                res.append(float(m0 @ (Rj @ P_w + tj)))
-                res.append(float(m0 @ (Rj @ Q_w + tj)))
-        return np.asarray(res, dtype=float)
+        t_cam = np.asarray([ts[pid] for pid in posed], dtype=float)[s2_cam]
+
+        def eq59(X: np.ndarray) -> np.ndarray:
+            Xw = np.einsum("nij,nj->ni", s2_Ri, X) + s2_ti
+            Xc = np.einsum("nij,nj->ni", s2_Rj, Xw) + t_cam
+            return np.sum(s2_m0 * Xc, axis=1)
+
+        P = np.asarray([ed_local[k][0] for k in s2_keys], dtype=float).reshape(-1, 3)
+        Q = np.asarray([ed_local[k][1] for k in s2_keys], dtype=float).reshape(-1, 3)
+        return np.concatenate([eq59(P), eq59(Q)])
+
+    n_s2 = len(s2_obs)
+    S2 = lil_matrix((2 * n_s2, 3 * nC + len(scale_free)), dtype=int)
+    for k, (ci_, _, _) in enumerate(s2_obs):
+        for row in (k, n_s2 + k):
+            S2[row, 3 * ci_ : 3 * ci_ + 3] = 1
+            if scale_free:
+                S2[row, 3 * nC :] = 1
 
     t0_guess = np.concatenate([cam_vecs[pid][3:6] for pid in posed])
     d0_guess = [math.log(dims0[s]) for s in scale_free]
     lo2 = np.asarray([-np.inf] * (3 * nC) + [math.log(0.2 * dims0[s]) for s in scale_free], dtype=float)
     hi2 = np.asarray([np.inf] * (3 * nC) + [math.log(5.0 * dims0[s]) for s in scale_free], dtype=float)
-    sol2 = least_squares(step2_res, np.concatenate([t0_guess, d0_guess]), bounds=(lo2, hi2), max_nfev=300)
+    sol2 = least_squares(
+        step2_res,
+        np.concatenate([t0_guess, d0_guess]),
+        bounds=(lo2, hi2),
+        max_nfev=300,
+        jac_sparsity=S2.tocsr(),
+    )
     ts_fit, dims_fit = unpack_step2(sol2.x)
 
     for pid in posed:
@@ -1072,6 +1159,12 @@ def solve_model_bundle(
 
     point_map = _match_model_points(spec, pts_obs)
     edge_map = _match_model_edges(spec, edge_obs)
+    limb_lookup = {
+        model.feature_id(ins, pn, model.LIMB_FEATURE): (ins, pn)
+        for ins in spec.instances
+        for (pn, _) in model.model_limbs(spec, spec.initial_dims())
+    }
+    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids)
 
     dims_start = dict(initial_dims or spec.initial_dims())
     poses_start: dict[str, tuple[np.ndarray, np.ndarray]] = {
@@ -1158,6 +1251,8 @@ def solve_model_bundle(
     ref_pt_terms: list[tuple[int, np.ndarray, np.ndarray]] = []
     mod_pt_terms: list[tuple[int, str, str, str, np.ndarray]] = []
     mod_edge_terms: list[tuple[int, str, str, str, tuple[np.ndarray, np.ndarray]]] = []
+    mod_limb_terms: list[tuple[int, str, str, np.ndarray]] = []
+    limb_warnings: list[str] = []
 
     for pid in posed:
         ci = c_idx_map[pid]
@@ -1171,9 +1266,19 @@ def solve_model_bundle(
             if eid in edge_map:
                 ins, pn, ek = edge_map[eid]
                 mod_edge_terms.append((ci, ins, pn, ek, seg))
+        for lid, lpts in sorted(limb_obs.get(pid, {}).items()):
+            if len(lpts) >= 3:
+                ins, pn = limb_lookup[lid]
+                mod_limb_terms.append((ci, ins, pn, lpts))
+            else:
+                limb_warnings.append(
+                    f"Horizon {lid!r} in photograph {pid!r} has {len(lpts)} point(s); "
+                    "at least 3 (5 or more advised) are needed, so it was ignored."
+                )
 
-    if not (mod_pt_terms or mod_edge_terms):
-        raise BundleError("No model point or edge observations matched spec")
+    if not (mod_pt_terms or mod_edge_terms or mod_limb_terms):
+        raise BundleError("No model point, edge or horizon observations matched spec")
+    n_limb_rows = sum(len(t[3]) for t in mod_limb_terms)
 
     C0 = np.asarray([cam_vecs[pid] for pid in posed], dtype=float)
     C_init = C0.copy()
@@ -1271,6 +1376,21 @@ def solve_model_bundle(
                     length_ref_px=opts.edge_length_ref_px,
                 )
                 out.extend([r1 * sc2000[ci], r2 * sc2000[ci]])
+            # Dome horizon (limb) residuals: one pixel residual per clicked point
+            if mod_limb_terms:
+                limbs_local = model.model_limbs(spec, d)
+                for ci, ins, pn, lpts in mod_limb_terms:
+                    R_i, t_i = poses[ins]
+                    c_loc, rad, _ = limbs_local[(pn, model.LIMB_FEATURE)]
+                    c_w = R_i @ c_loc + t_i
+                    for xy in lpts:
+                        out.append(
+                            dome_limb_residual(
+                                R_cams[ci], t_cams[ci], f_cams[ci], cx_cams[ci], cy_cams[ci],
+                                c_w, rad, xy,
+                            )
+                            * sc2000[ci]
+                        )
 
             pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, False, opts)
             return np.asarray(out + pri, dtype=float)
@@ -1278,7 +1398,7 @@ def solve_model_bundle(
         nx = nD + 6 * nI + 9 * nfc
         if nx == 0:
             continue
-        n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms))
+        n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms)) + n_limb_rows
         nr = n_obs_rows + 3 * nC
         S = lil_matrix((nr, nx), dtype=int)
 
@@ -1308,6 +1428,17 @@ def solve_model_bundle(
                 col = nD + 6 * nI + 9 * fc_map[ci]
                 S[row : row + 2, col : col + 9] = 1
             row += 2
+        for ci, ins, _, lpts in mod_limb_terms:
+            n_l = len(lpts)
+            if nD:
+                S[row : row + n_l, :nD] = 1
+            if ins in inst_idx:
+                icol = nD + 6 * inst_idx[ins]
+                S[row : row + n_l, icol : icol + 6] = 1
+            if ci in fc_map:
+                col = nD + 6 * nI + 9 * fc_map[ci]
+                S[row : row + n_l, col : col + 9] = 1
+            row += n_l
         for ci in range(nC):
             if ci in fc_map:
                 col = nD + 6 * nI + 9 * fc_map[ci]
@@ -1415,6 +1546,33 @@ def solve_model_bundle(
         ed_err2.append(d2)
         per_cam_err2[ci].append(d2)
 
+    limb_err2: list[float] = []
+    n_bad_limb = 0
+    if mod_limb_terms:
+        limbs_final = model.model_limbs(spec, final_dims)
+        for ci, ins, pn, lpts in mod_limb_terms:
+            R_i, t_i = final_poses[ins]
+            c_loc, rad, up_loc = limbs_final[(pn, model.LIMB_FEATURE)]
+            c_w, up_w = R_i @ c_loc + t_i, R_i @ up_loc
+            Rc, tc = cv2.Rodrigues(C0[ci, :3])[0], C0[ci, 3:6]
+            fc = math.exp(float(C0[ci, 6]))
+            cxc = posed_sizes[ci][0] / 2.0 + float(C0[ci, 7])
+            cyc = posed_sizes[ci][1] / 2.0 + float(C0[ci, 8])
+            for xy in lpts:
+                r_px = dome_limb_residual(Rc, tc, fc, cxc, cyc, c_w, rad, xy) * sc2000[ci]
+                limb_err2.append(r_px * r_px)
+                per_cam_err2[ci].append(r_px * r_px)
+                ray = Rc.T @ np.array([(xy[0] - cxc) / fc, (xy[1] - cyc) / fc, 1.0])
+                if not model.dome_limb_valid(-Rc.T @ tc, ray, c_w, rad, up_w):
+                    n_bad_limb += 1
+        if n_bad_limb:
+            limb_warnings.append(
+                f"{n_bad_limb} horizon point(s) touch the dome below its base plane, so they "
+                "probably mark the flat base rim or the ground, not the curved horizon; they "
+                "bias the dome fit."
+            )
+    warnings.extend(limb_warnings)
+
     cam_results: dict[str, CameraResult] = {}
     for ci, pid in enumerate(posed):
         w, h = sizes[pid]
@@ -1442,4 +1600,5 @@ def solve_model_bundle(
         point_rms_px2000=float(math.sqrt(float(np.mean(pt_err2)))) if pt_err2 else None,
         edge_rms_px2000=float(math.sqrt(float(np.mean(ed_err2)))) if ed_err2 else None,
         warnings=warnings,
+        limb_rms_px2000=float(math.sqrt(float(np.mean(limb_err2)))) if limb_err2 else None,
     )

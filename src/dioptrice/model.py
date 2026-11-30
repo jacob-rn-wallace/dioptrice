@@ -6,18 +6,36 @@ symbols enforce equality/symmetry), and are arranged in a tree by ``attach``
 relations so world positions and edges depend on only a small vector of model
 unknowns.
 
+Primitives: ``box``, ``cylinder`` (axis along local z), ``wedge`` (gable
+prism, ridge along local x), ``pyramid``, ``bay`` (six-sided plan prism) and
+``dome`` (a HALF SPHERE, flat base down). The dome has no edges: it is observed
+through its horizon (limb), the outline where the surface curves out of view,
+marked as several points on one polyline (see ``model_limbs``).
+
+Relations (a primitive has at most one):
+- ``attach``: face-to-face contact (a box or cylinder face onto a parent face).
+- ``place``: Facade's bounding-box relation (thesis 5.2). Per axis, a bound of
+  the child (MIN, CTR or MAX of its extent) is set equal to a bound of the
+  parent, plus an optional offset (mm, a number or a symbol); an axis without
+  bounds is simply translated by its offset from the parent's centre. Offsets
+  given as free symbols are solved like any other dimension.
+
 Coordinate frames:
-- Primitive local frame: box centred on its local origin ``(0, 0, 0)`` with
-  extents ``[-sx/2, +sx/2] x [-sy/2, +sy/2] x [-sz/2, +sz/2]`` in millimetres.
+- Primitive local frame: the primitive's bounding box is centred on the local
+  origin ``(0, 0, 0)`` with extents ``[-sx/2, +sx/2] x [-sy/2, +sy/2] x
+  [-sz/2, +sz/2]`` in millimetres (``primitive_size`` returns ``(sx, sy, sz)``
+  for every kind). Wedge, pyramid, bay and dome stand on their ``-y`` face.
 - Model root frame: local frame of the root primitive(s) (primitives without
-  an ``attach`` link).
+  an ``attach`` or ``place`` link).
 - Instance placement ``(R, t)`` maps model root frame into the target/reference
   frame via ``X_world = R @ X_model + t`` (millimetres).
 
 Honest limits:
-- Box and cylinder primitives with face-to-face ``attach`` and shared-symbol
-  equality relations only so far; cones, spheres, and ``coaxial`` / ``point_on``
-  relations are not implemented yet.
+- ``place`` is axis-aligned with its parent (no twirl or free rotation yet).
+- Cones, full spheres, ``coaxial`` and ``point_on`` relations are not
+  implemented yet.
+- A dome is a hemisphere only: the horizon points must lie on the curved
+  surface, not on the flat base rim; ``dome_limb_valid`` flags those that do not.
 - Symmetric boxes leave point labels as the only way to tell opposite corners
   apart; label wording in the spec must be unambiguous.
 - Dimensions unconstrained by the observed points (for example, a depth seen
@@ -62,14 +80,43 @@ class AttachRelation:
 
 
 @dataclass(frozen=True)
+class AxisPlace:
+    """One axis of a ``PlaceRelation``.
+
+    ``self_bound`` and ``parent_bound`` are both ``None`` (axis only translated
+    by ``offset`` from the parent's centre) or both one of MIN, CTR, MAX.
+    ``offset`` is millimetres: a number or a dimension symbol name.
+    """
+
+    self_bound: str | None = None
+    parent_bound: str | None = None
+    offset: str | float = 0.0
+
+
+@dataclass(frozen=True)
+class PlaceRelation:
+    """Facade bounding-box relation of a child primitive to a parent primitive."""
+
+    to: str
+    axes: dict[str, AxisPlace] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class PrimitiveSpec:
-    """One named parametric primitive in a model."""
+    """One named parametric primitive in a model.
+
+    ``size`` is the 3-element extent for box, cylinder, wedge and pyramid and
+    is empty for bay and dome, which use ``params`` (bay: x0, z0, x1, z1, y;
+    dome: radius).
+    """
 
     name: str
     kind: str
-    size: tuple[str | float, str | float, str | float]
+    size: tuple[str | float, ...]
     words: dict[str, tuple[str, str]] = field(default_factory=dict)
     attach: AttachRelation | None = None
+    params: dict[str, str | float] = field(default_factory=dict)
+    place: PlaceRelation | None = None
 
 
 @dataclass
@@ -124,15 +171,51 @@ def _validate_face_name(face: str) -> None:
         raise ModelError(f"Invalid face name {face!r}; expected e.g. 'f+x' or 'f-z'")
 
 
+_KINDS = ("box", "cylinder", "wedge", "pyramid", "bay", "dome")
+_PARAM_KINDS: dict[str, tuple[str, ...]] = {
+    "bay": ("x0", "z0", "x1", "z1", "y"),
+    "dome": ("radius",),
+}
+_BOUNDS = ("MIN", "CTR", "MAX")
+LIMB_FEATURE = "limb"
+
+# Named vertices (local frame) and edges (vertex index pairs) of the faceted
+# kinds. Edge keys are ``e<k>`` with k the position in the edge table.
+_VERTEX_NAMES: dict[str, tuple[str, ...]] = {
+    "wedge": ("c---", "c+--", "c+-+", "c--+", "k-", "k+"),
+    "pyramid": ("c---", "c+--", "c+-+", "c--+", "apex"),
+    "bay": tuple(f"p{i}" for i in range(6)) + tuple(f"q{i}" for i in range(6)),
+}
+_EDGE_TABLE: dict[str, tuple[tuple[int, int], ...]] = {
+    "wedge": ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (0, 4), (3, 4), (1, 5), (2, 5)),
+    "pyramid": ((0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 4), (2, 4), (3, 4)),
+    "bay": tuple((i, (i + 1) % 6) for i in range(6))
+    + tuple((6 + i, 6 + (i + 1) % 6) for i in range(6))
+    + tuple((i, 6 + i) for i in range(6)),
+}
+_FACE_TABLE: dict[str, tuple[tuple[int, ...], ...]] = {
+    "wedge": ((0, 3, 2, 1), (0, 1, 5, 4), (3, 4, 5, 2), (0, 4, 3), (1, 2, 5)),
+    "pyramid": ((0, 3, 2, 1), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)),
+    "bay": ((5, 4, 3, 2, 1, 0), (6, 7, 8, 9, 10, 11))
+    + tuple((i, (i + 1) % 6, 6 + (i + 1) % 6, 6 + i) for i in range(6)),
+}
+
+
 def _validate_feature_name(kind: str, feat: str) -> None:
-    if kind not in ("box", "cylinder"):
+    if kind not in _KINDS:
         raise NotImplementedError(
-            f"Primitive type {kind!r} is not implemented yet (boxes and cylinders only)"
+            f"Primitive type {kind!r} is not implemented yet (implemented: {', '.join(_KINDS)})"
         )
     if feat.startswith("f"):
         _validate_face_name(feat)
         return
-    if kind == "box":
+    if kind in _VERTEX_NAMES:
+        if feat in _VERTEX_NAMES[kind]:
+            return
+    elif kind == "dome":
+        if feat == "apex":
+            return
+    elif kind == "box":
         if len(feat) == 4 and feat[0] == "c" and all(c in "+-" for c in feat[1:]):
             return
     elif kind == "cylinder":
@@ -171,22 +254,37 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
         if not isinstance(pdata, Mapping):
             raise ModelError(f"Primitive {pname!r} must be an object")
         kind = str(pdata.get("type", "box"))
-        if kind not in ("box", "cylinder"):
+        if kind not in _KINDS:
             raise NotImplementedError(
-                f"Primitive type {kind!r} on {pname!r} is not implemented yet (boxes and cylinders only)"
+                f"Primitive type {kind!r} on {pname!r} is not implemented yet "
+                f"(implemented: {', '.join(_KINDS)})"
             )
-        size_raw = pdata.get("size")
-        if kind == "cylinder" and isinstance(size_raw, (list, tuple)) and len(size_raw) == 2:
-            # [diameter, height] -> (diameter, diameter, height) along local (x, y, z)
-            size_raw = [size_raw[0], size_raw[0], size_raw[1]]
-        if not isinstance(size_raw, (list, tuple)) or len(size_raw) != 3:
-            raise ModelError(f"Primitive {pname!r} ({kind}) must define 3-element 'size'")
-        size: tuple[str | float, str | float, str | float] = tuple(
-            s if isinstance(s, str) else float(s) for s in size_raw  # type: ignore[assignment]
-        )
-        for s in size:
-            if isinstance(s, str) and s not in dims:
-                raise ModelError(f"Primitive {pname!r} references unknown symbol {s!r}")
+
+        def _sym_or_num(v: Any, what: str) -> str | float:
+            if isinstance(v, str):
+                if v not in dims:
+                    raise ModelError(f"Primitive {pname!r} references unknown symbol {v!r} ({what})")
+                return v
+            return float(v)
+
+        size: tuple[str | float, ...] = ()
+        params: dict[str, str | float] = {}
+        if kind in _PARAM_KINDS:
+            raw_params = pdata.get("params")
+            need = _PARAM_KINDS[kind]
+            if not isinstance(raw_params, Mapping) or set(raw_params) != set(need):
+                raise ModelError(
+                    f"Primitive {pname!r} ({kind}) must define 'params' with exactly {list(need)}"
+                )
+            params = {k: _sym_or_num(raw_params[k], k) for k in need}
+        else:
+            size_raw = pdata.get("size")
+            if kind == "cylinder" and isinstance(size_raw, (list, tuple)) and len(size_raw) == 2:
+                # [diameter, height] -> (diameter, diameter, height) along local (x, y, z)
+                size_raw = [size_raw[0], size_raw[0], size_raw[1]]
+            if not isinstance(size_raw, (list, tuple)) or len(size_raw) != 3:
+                raise ModelError(f"Primitive {pname!r} ({kind}) must define 3-element 'size'")
+            size = tuple(_sym_or_num(s, "size") for s in size_raw)
 
         words: dict[str, tuple[str, str]] = {}
         for ax, pair in (pdata.get("words") or {}).items():
@@ -206,8 +304,45 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
                 twist_deg=float(attach_raw.get("twist_deg", 0.0)),
             )
 
+        place: PlaceRelation | None = None
+        place_raw = pdata.get("place")
+        if place_raw is not None:
+            if attach is not None:
+                raise ModelError(f"Primitive {pname!r} has both 'attach' and 'place'")
+            if not isinstance(place_raw, Mapping) or "to" not in place_raw:
+                raise ModelError(f"'place' on {pname!r} must be an object with 'to'")
+            axes: dict[str, AxisPlace] = {}
+            for ax in "xyz":
+                a = place_raw.get(ax)
+                if a is None:
+                    continue
+                if isinstance(a, (list, tuple)):  # shorthand [self_bound, parent_bound]
+                    a = {"self": a[0], "parent": a[1]}
+                if not isinstance(a, Mapping):
+                    raise ModelError(f"'place' axis {ax!r} on {pname!r} must be an object or pair")
+                sb, pb = a.get("self"), a.get("parent")
+                if (sb is None) != (pb is None):
+                    raise ModelError(
+                        f"'place' axis {ax!r} on {pname!r}: give both 'self' and 'parent' or neither"
+                    )
+                for b in (sb, pb):
+                    if b is not None and b not in _BOUNDS:
+                        raise ModelError(f"Bound {b!r} on {pname!r} must be one of {_BOUNDS}")
+                axes[ax] = AxisPlace(
+                    self_bound=None if sb is None else str(sb),
+                    parent_bound=None if pb is None else str(pb),
+                    offset=_sym_or_num(a.get("offset", 0.0), "offset"),
+                )
+            place = PlaceRelation(to=str(place_raw["to"]), axes=axes)
+
         primitives[str(pname)] = PrimitiveSpec(
-            name=str(pname), kind=kind, size=size, words=words, attach=attach
+            name=str(pname),
+            kind=kind,
+            size=size,
+            words=words,
+            attach=attach,
+            params=params,
+            place=place,
         )
 
     instances = [str(i) for i in (data.get("instances") or [name])]
@@ -276,13 +411,38 @@ def face_vector(face: str) -> np.ndarray:
     return out
 
 
-def primitive_size(spec: ModelSpec, dims: Mapping[str, float], prim_name: str) -> np.ndarray:
-    """Evaluate the numeric ``(sx, sy, sz)`` dimensions of ``prim_name`` in mm."""
+def _num(dims: Mapping[str, float], v: str | float) -> float:
+    return float(dims[v]) if isinstance(v, str) else float(v)
+
+
+def primitive_params(
+    spec: ModelSpec, dims: Mapping[str, float], prim_name: str
+) -> dict[str, float]:
+    """Evaluate the numeric ``params`` of a bay or dome primitive (empty for other kinds)."""
     prim = spec.primitives[prim_name]
-    return np.asarray(
-        [dims[v] if isinstance(v, str) else float(v) for v in prim.size],
-        dtype=float,
-    )
+    return {k: _num(dims, v) for k, v in prim.params.items()}
+
+
+def primitive_size(spec: ModelSpec, dims: Mapping[str, float], prim_name: str) -> np.ndarray:
+    """Evaluate the bounding-box extents ``(sx, sy, sz)`` of ``prim_name`` in mm.
+
+    For a bay the extents are ``(2 max(x0, x1), y, z0 + z1)``; for a dome of
+    radius ``r`` they are ``(2 r, r, 2 r)`` (a half sphere standing on its
+    ``-y`` face). Other kinds return their ``size``.
+    """
+    prim = spec.primitives[prim_name]
+    if prim.kind == "bay":
+        p = primitive_params(spec, dims, prim_name)
+        return np.array([2.0 * max(p["x0"], p["x1"]), p["y"], p["z0"] + p["z1"]], dtype=float)
+    if prim.kind == "dome":
+        r = primitive_params(spec, dims, prim_name)["radius"]
+        return np.array([2.0 * r, r, 2.0 * r], dtype=float)
+    return np.asarray([_num(dims, v) for v in prim.size], dtype=float)
+
+
+def _bound(extent: float, which: str) -> float:
+    """Position of MIN / CTR / MAX of a centred extent."""
+    return -0.5 * extent if which == "MIN" else (0.5 * extent if which == "MAX" else 0.0)
 
 
 def primitive_frames(
@@ -300,6 +460,24 @@ def primitive_frames(
         prim = spec.primitives.get(name)
         if prim is None:
             raise ModelError(f"Unknown primitive {name!r}")
+        if prim.place is not None:
+            visiting.add(name)
+            Rp, tp = resolve(prim.place.to)
+            visiting.remove(name)
+            sp = primitive_size(spec, dims, prim.place.to)
+            sc = primitive_size(spec, dims, name)
+            t_loc = np.zeros(3, dtype=float)
+            for i, ax in enumerate("xyz"):
+                a = prim.place.axes.get(ax)
+                if a is None:
+                    continue
+                off = _num(dims, a.offset)
+                if a.self_bound is not None and a.parent_bound is not None:
+                    t_loc[i] = _bound(sp[i], a.parent_bound) - _bound(sc[i], a.self_bound) + off
+                else:
+                    t_loc[i] = off
+            frames[name] = (Rp, Rp @ t_loc + tp)
+            return frames[name]
         if prim.attach is None:
             frames[name] = (np.eye(3), np.zeros(3, dtype=float))
             return frames[name]
@@ -335,6 +513,25 @@ def feature_local(
 ) -> np.ndarray:
     """Return local 3D coordinates (mm) of feature ``feat`` on ``prim_name``."""
     s = primitive_size(spec, dims, prim_name)
+    kind = spec.primitives[prim_name].kind
+    if kind == "bay" and feat[0] in "pq" and feat[1:].isdigit():
+        p = primitive_params(spec, dims, prim_name)
+        zf = p["z0"] + p["z1"]
+        plan = (
+            (-p["x0"], 0.0),
+            (p["x0"], 0.0),
+            (p["x0"], p["z0"]),
+            (p["x1"], zf),
+            (-p["x1"], zf),
+            (-p["x0"], p["z0"]),
+        )
+        x, zq = plan[int(feat[1:])]
+        return np.array([x, (-0.5 if feat[0] == "p" else 0.5) * p["y"], zq - 0.5 * zf], dtype=float)
+    if kind in ("wedge", "pyramid") and feat in ("k-", "k+", "apex"):
+        x = 0.0 if feat == "apex" else (-0.5 * s[0] if feat == "k-" else 0.5 * s[0])
+        return np.array([x, 0.5 * s[1], 0.0], dtype=float)
+    if kind == "dome" and feat == "apex":
+        return np.array([0.0, 0.5 * s[1], 0.0], dtype=float)
     if feat.startswith("c"):
         return np.asarray(
             [(1.0 if feat[1 + i] == "+" else -1.0) * s[i] / 2.0 for i in range(3)],
@@ -428,7 +625,112 @@ def model_edges(
                     p0 = xform(R, t, feature_local(spec, dims, pn, f"r{sg}{ax}-z"))
                     p1 = xform(R, t, feature_local(spec, dims, pn, f"r{sg}{ax}+z"))
                     out[(pn, f"ez_{sg}{ax}")] = (p0, p1)
+        elif prim.kind in _EDGE_TABLE:
+            names = _VERTEX_NAMES[prim.kind]
+            verts = [xform(R, t, feature_local(spec, dims, pn, nm)) for nm in names]
+            for k, (i, j) in enumerate(_EDGE_TABLE[prim.kind]):
+                out[(pn, f"e{k}")] = (verts[i], verts[j])
     return out
+
+
+def primitive_faces(
+    spec: ModelSpec, dims: Mapping[str, float], prim_name: str, *, dome_segments: int = 24,
+    dome_rings: int = 6,
+) -> list[np.ndarray]:
+    """Return the faces of a wedge, pyramid, bay or dome as ``(n, 3)`` arrays in the local frame.
+
+    Intended for display and export; box and cylinder faces are built by the
+    callers that need them. Dome faces are a tessellation of the half sphere for
+    drawing only (the model itself treats the dome as a true sphere).
+    """
+    kind = spec.primitives[prim_name].kind
+    if kind in _FACE_TABLE:
+        verts = np.array(
+            [feature_local(spec, dims, prim_name, nm) for nm in _VERTEX_NAMES[kind]], dtype=float
+        )
+        return [verts[list(f)] for f in _FACE_TABLE[kind]]
+    if kind == "dome":
+        r = primitive_params(spec, dims, prim_name)["radius"]
+        c = np.array([0.0, -0.5 * r, 0.0])
+        faces: list[np.ndarray] = []
+        th = np.linspace(0.0, 2.0 * math.pi, dome_segments, endpoint=False)
+        phi = np.linspace(0.0, 0.5 * math.pi, dome_rings + 1)
+
+        def pt(ph: float, t: float) -> np.ndarray:
+            return c + r * np.array([math.cos(ph) * math.cos(t), math.sin(ph), math.cos(ph) * math.sin(t)])
+
+        for ri in range(dome_rings):
+            for si in range(dome_segments):
+                t0, t1 = th[si], th[(si + 1) % dome_segments]
+                faces.append(np.array([pt(phi[ri], t0), pt(phi[ri], t1), pt(phi[ri + 1], t1), pt(phi[ri + 1], t0)]))
+        faces.append(np.array([pt(0.0, t) for t in th[::-1]]))
+        return faces
+    return []
+
+
+def dome_sphere(
+    spec: ModelSpec,
+    dims: Mapping[str, float],
+    prim_name: str,
+    frames: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+) -> tuple[np.ndarray, float, np.ndarray]:
+    """Return ``(centre, radius, up)`` of a dome's sphere in the model root frame (mm).
+
+    The hemisphere is the part of the sphere on the ``up`` side of the plane
+    through ``centre`` (the flat base).
+    """
+    if spec.primitives[prim_name].kind != "dome":
+        raise ModelError(f"{prim_name!r} is not a dome")
+    fr = frames if frames is not None else primitive_frames(spec, dims)
+    R, t = fr[prim_name]
+    r = primitive_params(spec, dims, prim_name)["radius"]
+    return R @ np.array([0.0, -0.5 * r, 0.0]) + t, r, R @ np.array([0.0, 1.0, 0.0])
+
+
+def model_limbs(
+    spec: ModelSpec,
+    dims: Mapping[str, float],
+    pose: tuple[np.ndarray, np.ndarray] | None = None,
+) -> dict[tuple[str, str], tuple[np.ndarray, float, np.ndarray]]:
+    """Evaluate ``(centre, radius, up)`` (mm) for every dome, keyed ``(primitive, "limb")``.
+
+    A dome's observable outline is its horizon, the limb of the sphere seen from
+    each camera. ``pose`` may be ``(R_3x3, t_3)`` or ``(rvec_3, t_3)``.
+    """
+    norm_pose = _normalize_pose(pose)
+    frames = primitive_frames(spec, dims)
+    out: dict[tuple[str, str], tuple[np.ndarray, float, np.ndarray]] = {}
+    for pn, prim in spec.primitives.items():
+        if prim.kind != "dome":
+            continue
+        c, r, up = dome_sphere(spec, dims, pn, frames)
+        if norm_pose is not None:
+            c = norm_pose[0] @ c + norm_pose[1]
+            up = norm_pose[0] @ up
+        out[(pn, LIMB_FEATURE)] = (c, r, up)
+    return out
+
+
+def dome_limb_valid(
+    cam_centre: np.ndarray,
+    ray_dir: np.ndarray,
+    centre: np.ndarray,
+    radius: float,
+    up: np.ndarray,
+    *,
+    tol_frac: float = 0.02,
+) -> bool:
+    """Whether a marked horizon ray touches the HEMISPHERE (not the cut-off lower half).
+
+    The ray ``cam_centre + s * ray_dir`` is nearly tangent to the sphere at its
+    point of closest approach to ``centre``. That point belongs to the dome only
+    if it lies on the ``up`` side of the base plane (within ``tol_frac * radius``).
+    """
+    d = np.asarray(ray_dir, dtype=float)
+    d = d / np.linalg.norm(d)
+    s = float((centre - cam_centre) @ d)
+    closest = cam_centre + s * d
+    return float((closest - centre) @ up) >= -tol_frac * radius
 
 
 def encode_feature(feat: str) -> str:
@@ -451,6 +753,37 @@ def feature_label(spec: ModelSpec, instance: str, prim_name: str, feat: str) -> 
             return f"{sign}{ax}"
         return pair[1] if sign == "+" else pair[0]
 
+    kind = spec.primitives[prim_name].kind
+    if feat == LIMB_FEATURE:
+        return (
+            f"{instance} {prim_name}: the HORIZON of the dome: click 5 or more points along "
+            "the outline where the dome's surface curves away out of view (not the flat "
+            "base rim, not painted or modelled lines)"
+        )
+    if feat == "apex":
+        return f"{instance} {prim_name}: the APEX, the very top point"
+    if feat in ("k-", "k+"):
+        return (
+            f"{instance} {prim_name}: the RIDGE END on the {word('x', feat[1])} side "
+            "(where the ridge line meets the gable end)"
+        )
+    if kind == "bay" and feat[0] in "pq" and feat[1:].isdigit():
+        names = (
+            "back-left", "back-right", "right shoulder", "front-right", "front-left",
+            "left shoulder",
+        )
+        level = "BOTTOM" if feat[0] == "p" else "TOP"
+        return (
+            f"{instance} {prim_name}: the {level} corner of the bay at its "
+            f"{names[int(feat[1:])]} (plan corner {feat[1:]})"
+        )
+    if kind in _EDGE_TABLE and feat[0] == "e" and feat[1:].isdigit():
+        i, j = _EDGE_TABLE[kind][int(feat[1:])]
+        a, b = _VERTEX_NAMES[kind][i], _VERTEX_NAMES[kind][j]
+        return (
+            f"{instance} {prim_name}: the straight EDGE joining vertex {a} and vertex {b} "
+            "(mark two points on the visible part of the edge)"
+        )
     if feat.startswith("c"):
         parts = ", ".join(word(ax, feat[1 + i]) for i, ax in enumerate("xyz"))
         return (

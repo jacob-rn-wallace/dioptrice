@@ -236,6 +236,17 @@ def _serialize_model_geometry(
                             ],
                         }
                     )
+            else:
+                # wedge, pyramid, bay, dome: faces come from the model module
+                for poly in model.primitive_faces(spec, dims, pname):
+                    poly_w = (Rw @ poly.T).T + tw
+                    faces_out.append(
+                        {
+                            "instance": ins,
+                            "primitive": pname,
+                            "pts": [[round(float(c), 3) for c in pt] for pt in poly_w],
+                        }
+                    )
 
         ed_map = model.model_edges(spec, dims, pose=inst_poses[ins])
         for (pn, ek), (p0, p1) in sorted(ed_map.items()):
@@ -268,9 +279,13 @@ def _serialize_model_geometry(
     symbol_refs: dict[str, int] = {sym: 0 for sym in spec.dims}
     children: dict[str, list[str]] = {pn: [] for pn in spec.primitives}
     for pn, p in spec.primitives.items():
-        if p.attach is not None and p.attach.to in children:
-            children[p.attach.to].append(pn)
-        for s in (p.size[:2] if p.kind == "cylinder" else p.size):
+        parent = p.attach.to if p.attach is not None else (p.place.to if p.place else None)
+        if parent in children:
+            children[parent].append(pn)
+        refs = list(p.size[:2] if p.kind == "cylinder" else p.size) + list(p.params.values())
+        if p.place is not None:
+            refs += [a.offset for a in p.place.axes.values()]
+        for s in refs:
             if isinstance(s, str) and s in symbol_refs:
                 symbol_refs[s] += 1
 
@@ -286,6 +301,8 @@ def _serialize_model_geometry(
             pn: {
                 "type": p.kind,
                 "size": list(p.size),
+                "params": dict(p.params),
+                "place": _place_to_dict(p.place),
                 "children": children[pn],
                 "attach": (
                     {
@@ -306,13 +323,28 @@ def _serialize_model_geometry(
     }
 
 
+def _place_to_dict(place: model.PlaceRelation | None) -> dict[str, Any] | None:
+    if place is None:
+        return None
+    out: dict[str, Any] = {"to": place.to}
+    for ax, a in place.axes.items():
+        entry: dict[str, Any] = {"offset": a.offset}
+        if a.self_bound is not None:
+            entry["self"], entry["parent"] = a.self_bound, a.parent_bound
+        out[ax] = entry
+    return out
+
+
 def _spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
     prims_out: dict[str, Any] = {}
     for pn, p in spec.primitives.items():
-        entry: dict[str, Any] = {
-            "type": p.kind,
-            "size": [p.size[0], p.size[2]] if p.kind == "cylinder" else list(p.size),
-        }
+        entry: dict[str, Any] = {"type": p.kind}
+        if p.params:
+            entry["params"] = dict(p.params)
+        else:
+            entry["size"] = [p.size[0], p.size[2]] if p.kind == "cylinder" else list(p.size)
+        if p.place is not None:
+            entry["place"] = _place_to_dict(p.place)
         if p.words:
             entry["words"] = {ax: list(pair) for ax, pair in p.words.items()}
         if p.attach is not None:
