@@ -415,3 +415,69 @@ def test_block_builder_equate_lock_and_link_correspondence():
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+
+def test_workbench_dome_horizon_marks_solve_and_overlay():
+    """The horizon of a dome flows through the workbench: listing, marks, solve and the overlay."""
+    import test_pavilion as pav
+
+    spec, truth, mfs, n_limb = pav._build(seed=21, n_cameras=6, noise_px=0.8, with_limbs=True)
+    assert n_limb >= 3
+    spec_dict = pav._spec_dict()
+    lid = model.feature_id("PAV", "dome", model.LIMB_FEATURE)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        proj = Path(tmpdir) / "proj"
+        photos_dir = proj / "photos"
+        photos_dir.mkdir(parents=True)
+        (proj / "model.json").write_text(json.dumps(spec_dict), encoding="utf-8")
+        marks_dir = proj / "pavilion-marks"
+        dummy = np.full((60, 80, 3), 90, dtype=np.uint8)
+        for mf in mfs:
+            marks.save_mark_file(mf, marks_dir / f"pavilion-marks-{mf.photo_id}.json")
+            cv2.imwrite(str(photos_dir / f"{mf.photo_id}.png"), dummy)
+        srv, _cfg = create_workbench_server(
+            project_root=proj,
+            image_dir=photos_dir,
+            model_path=proj / "model.json",
+            ref_path=None,
+            solve_out=proj / "solve.json",
+            port=0,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            project = _get_json(base + "/api/project")
+            assert [lb["id"] for lb in project["model"]["limbs"]] == [lid]
+            assert lid in project["edge_ids"]
+            assert any(f[0] == lid and "HORIZON" in f[2] for f in project["feature_sets"]["pavilion"])
+            # a dome has no edges of its own
+            assert not any(e["primitive"] == "dome" for e in project["model"]["edges"])
+            assert project["model"]["faces"]
+
+            solved = _post_json(base + "/api/solve", {"mode": "model"})["solve"]
+            assert solved["limb_rms_px2000"] is not None and solved["limb_rms_px2000"] < 3.0
+            tol = 0.04 * truth["dome_r"] + 2.0
+            assert abs(solved["dims"]["dome_r"] - truth["dome_r"]) < tol
+
+            # The predicted horizon drawn on a photograph lies on the clicks that were marked
+            pid = next(m.photo_id for m in mfs if lid in m.edges)
+            rep = _get_json(base + f"/api/reproject?photo={pid}")
+            runs = [np.asarray(r, dtype=float) for lb in rep["limbs"] for r in lb["runs"]]
+            assert runs and all(len(r) >= 2 for r in runs)
+            dense = np.vstack(
+                [
+                    np.column_stack(
+                        [np.interp(np.linspace(0, len(r) - 1, 20 * len(r)), np.arange(len(r)), r[:, k]) for k in (0, 1)]
+                    )
+                    for r in runs
+                ]
+            )
+            clicks = np.asarray(next(m for m in mfs if m.photo_id == pid).edges[lid].points, dtype=float)
+            gaps = [float(np.min(np.linalg.norm(dense - c, axis=1))) for c in clicks]
+            assert max(gaps) < 4.0, f"predicted horizon misses marked clicks by up to {max(gaps):.1f} px"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)

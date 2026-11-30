@@ -362,6 +362,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
             "sd": mod_res.sd,
             "point_rms_px2000": mod_res.point_rms_px2000,
             "edge_rms_px2000": mod_res.edge_rms_px2000,
+            "limb_rms_px2000": mod_res.limb_rms_px2000,
             "warnings": mod_res.warnings,
         }
 

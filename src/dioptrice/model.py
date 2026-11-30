@@ -711,6 +711,52 @@ def model_limbs(
     return out
 
 
+def dome_horizon_runs(
+    cam_centre: np.ndarray,
+    centre: np.ndarray,
+    radius: float,
+    up: np.ndarray,
+    *,
+    n: int = 120,
+) -> list[np.ndarray]:
+    """3D points of the hemisphere's horizon as seen from ``cam_centre``, as polyline runs.
+
+    The horizon of a sphere is a circle; only the part on the ``up`` side of the
+    base plane belongs to the dome, which can split the circle into one or two
+    runs. Returns an empty list when the camera is inside the sphere.
+    """
+    v = np.asarray(cam_centre, dtype=float) - centre
+    D = float(np.linalg.norm(v))
+    if D <= radius * 1.001:
+        return []
+    w = v / D
+    p0 = centre + w * radius * radius / D
+    rho = radius * math.sqrt(1.0 - radius * radius / (D * D))
+    a = np.cross(w, [0.0, 0.0, 1.0] if abs(w[2]) < 0.9 else [1.0, 0.0, 0.0])
+    a /= np.linalg.norm(a)
+    b = np.cross(w, a)
+    th = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    ring = np.array([p0 + rho * (math.cos(t) * a + math.sin(t) * b) for t in th])
+    ok = ((ring - centre) @ up) >= 0.0
+    if ok.all():
+        return [np.vstack([ring, ring[:1]])]
+    if not ok.any():
+        return []
+    start = int(np.argmax(~ok))  # rotate so the ring begins at a hidden sample
+    ring, ok = np.roll(ring, -start, axis=0), np.roll(ok, -start)
+    runs: list[np.ndarray] = []
+    cur: list[np.ndarray] = []
+    for p, good in zip(ring, ok):
+        if good:
+            cur.append(p)
+        elif cur:
+            runs.append(np.array(cur))
+            cur = []
+    if cur:
+        runs.append(np.array(cur))
+    return runs
+
+
 def dome_limb_valid(
     cam_centre: np.ndarray,
     ray_dir: np.ndarray,
@@ -817,6 +863,19 @@ def generate_marker_set(
         for key, xyz in pts_model.items():
             v = Rv @ xyz
             proj_pts[(ins, key[0], key[1])] = np.array([v[0], -v[2]], dtype=float)
+
+    if not proj_pts:  # edge-only model (no point features): nothing to lay out
+        payload = {
+            "title": f"{spec.name} marker (generated from the primitive model {spec.name})",
+            "features": [],
+        }
+        if out_path is not None:
+            p = Path(out_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open("w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=1)
+                fh.write("\n")
+        return payload
 
     arr = np.asarray(list(proj_pts.values()), dtype=float)
     lo, hi = arr.min(axis=0), arr.max(axis=0)

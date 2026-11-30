@@ -162,6 +162,7 @@ def _serialize_model_geometry(
     faces_out: list[dict[str, Any]] = []
     edges_out: list[dict[str, Any]] = []
     points_out: list[dict[str, Any]] = []
+    limbs_out: list[dict[str, Any]] = []
 
     box_quad_idx = (
         (0, 1, 3, 2),
@@ -262,6 +263,20 @@ def _serialize_model_geometry(
                     "p1": [round(float(v), 3) for v in p1],
                 }
             )
+        for (pn, _), (c_w, r_w, up_w) in sorted(
+            model.model_limbs(spec, dims, pose=inst_poses[ins]).items()
+        ):
+            limbs_out.append(
+                {
+                    "id": model.feature_id(ins, pn, model.LIMB_FEATURE),
+                    "instance": ins,
+                    "primitive": pn,
+                    "label": model.feature_label(spec, ins, pn, model.LIMB_FEATURE),
+                    "centre": [round(float(v), 3) for v in c_w],
+                    "radius": round(float(r_w), 3),
+                    "up": [round(float(v), 6) for v in up_w],
+                }
+            )
         pt_map = model.model_points(spec, dims, pose=inst_poses[ins])
         for (pn, ft), p in sorted(pt_map.items()):
             fid = model.feature_id(ins, pn, ft)
@@ -320,6 +335,7 @@ def _serialize_model_geometry(
         "faces": faces_out,
         "edges": edges_out,
         "points": points_out,
+        "limbs": limbs_out,
     }
 
 
@@ -433,6 +449,18 @@ class _WorkbenchState:
                                 [20.0 + (idx % 6) * 40.0, 25.0 + (idx // 6) * 20.0],
                             ]
                         )
+            for ins in self.config.spec.instances:
+                for (pn, _) in model.model_limbs(self.config.spec, self.config.spec.initial_dims()):
+                    lid = model.feature_id(ins, pn, model.LIMB_FEATURE)
+                    if lid not in seen_ids:
+                        entries.append(
+                            [
+                                lid,
+                                f"{ins}:{pn} horizon",
+                                model.feature_label(self.config.spec, ins, pn, model.LIMB_FEATURE),
+                                [20.0, 15.0],
+                            ]
+                        )
             out[self.config.default_set] = entries
         if self.config.reference is not None:
             active = self.config.reference.active_features()
@@ -539,6 +567,8 @@ class _WorkbenchState:
                 for ins in self.config.spec.instances:
                     for pn, ek in ed_3d:
                         all_edge_ids.add(model.feature_id(ins, pn, ek))
+                    for pn, lk in model.model_limbs(self.config.spec, self.config.spec.initial_dims()):
+                        all_edge_ids.add(model.feature_id(ins, pn, lk))
             for pm in marks_by_set.values():
                 for mf in pm.values():
                     all_edge_ids.update(mf.edge_states)
@@ -632,7 +662,31 @@ class _WorkbenchState:
                         }
                     )
 
-            return {"photo": photo_id, "posed": True, "edges": edges_2d, "points": pts_2d}
+            limbs_2d: list[dict[str, Any]] = []
+            for lb in (mod_geom or {}).get("limbs", []):
+                cam_c = -R.T @ t
+                runs = model.dome_horizon_runs(
+                    cam_c,
+                    np.asarray(lb["centre"], dtype=float),
+                    float(lb["radius"]),
+                    np.asarray(lb["up"], dtype=float),
+                )
+                polylines = []
+                for run in runs:
+                    pc = (R @ run.T).T + t
+                    pc = pc[pc[:, 2] > 10.0]
+                    if len(pc) >= 2:
+                        q = _project_cam_pts(pc, f_px, w, h, pp)
+                        polylines.append([[round(float(a), 2), round(float(b), 2)] for a, b in q])
+                limbs_2d.append({"id": lb["id"], "runs": polylines})
+
+            return {
+                "photo": photo_id,
+                "posed": True,
+                "edges": edges_2d,
+                "points": pts_2d,
+                "limbs": limbs_2d,
+            }
 
     def run_solve(
         self,
@@ -724,6 +778,7 @@ class _WorkbenchState:
                         else mb.edge_rms_px2000,
                         "point_rms_px2000": mb.point_rms_px2000,
                         "edge_rms_px2000": mb.edge_rms_px2000,
+                        "limb_rms_px2000": mb.limb_rms_px2000,
                         "dims": {k: float(v) for k, v in mb.dims.items()},
                         "sd": {
                             k: (float(v) if math.isfinite(v) else None)
