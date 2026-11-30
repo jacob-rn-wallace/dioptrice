@@ -590,3 +590,35 @@ def flagged_symbols(res, symbols):
         if sd is None or not np.isfinite(sd) or sd > 0.25 * v:
             out.append(sym)
     return out
+
+
+def mislink_edges(mark_files, n: int, seed: int):
+    """Copies of ``mark_files`` with ``n`` straight-edge marks reassigned to another edge id.
+
+    Returns ``(new_files, wrong)`` where ``wrong`` maps ``(photo, wrong_id)`` to the true id.
+    """
+    from dioptrice import marks
+
+    rng = np.random.default_rng(seed)
+    cands = [(i, k) for i, mf in enumerate(mark_files) for k in mf.edges if not k.endswith("limb")]
+    ids = sorted({k for _, k in cands})
+    out = [
+        marks.MarkFile(
+            photo_id=m.photo_id, feature_set=m.feature_set, width=m.width, height=m.height,
+            points=dict(m.points), edges=dict(m.edges), states=dict(m.states),
+            point_states=dict(m.point_states), edge_states=dict(m.edge_states), metadata=dict(m.metadata),
+        )
+        for m in mark_files
+    ]
+    wrong = {}
+    for pi in rng.permutation(len(cands))[:n]:
+        i, k = cands[pi]
+        mf = out[i]
+        pool = [x for x in ids if x != k and x not in mf.edges]
+        if not pool:
+            continue
+        new = pool[rng.integers(len(pool))]
+        em = mf.edges.pop(k)
+        mf.edges[new] = marks.EdgeMark(id=new, points=em.points)
+        wrong[(mf.photo_id, new)] = k
+    return out, wrong

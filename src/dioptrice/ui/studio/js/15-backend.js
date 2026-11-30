@@ -42,10 +42,24 @@ function applyBackendResult(rep) {
     cam.intr.f = c.intr.f; cam.intr.u0 = c.intr.u0; cam.intr.v0 = c.intr.v0;
   }
   State.backendReport = rep;
+  // links the audit found suspect (excluded from the solution or still fitting badly), drawn in red
+  State.suspectLinks = new Set(((rep.audit && rep.audit.excluded) || []).concat((rep.audit && rep.audit.suspect) || [])
+    .map(l => `${l.camera}|${l.feature_id}`));
   solveModelHierarchy();
   State.rmsHistory = [computeGlobalStats().rms];
   refreshAllViews();
   renderBackendReport(rep);
+}
+
+function auditHtml(rep) {
+  const a = rep.audit; if (!a || !a.enabled) return '';
+  const row = (l, kind) => `<li><button class="be-link" data-cam="${escHtml(l.camera)}" data-feat="${l.feature_id}">` +
+    `${escHtml(l.camera)} · ${escHtml(l.block)} edge ${l.edge_index} · ${l.rms_px2000.toFixed(1)} px</button> ${kind}` +
+    (l.fits_instead ? ` — fits ${escHtml(l.fits_instead.block)} edge ${l.fits_instead.edge_index} instead` : '') + '</li>';
+  const items = a.excluded.map(l => row(l, 'left out')).concat(a.suspect.map(l => row(l, 'still suspect')));
+  if (!items.length) return '<div class="be-sub">Link audit</div><div class="be-foot">No link fits much worse than the rest.</div>';
+  return `<div class="be-sub">Link audit: check these links</div><ul class="be-list be-audit">${items.join('')}</ul>` +
+    (a.warnings || []).map(w => `<div class="be-foot be-warn">${escHtml(w)}</div>`).join('');
 }
 
 function renderBackendReport(rep) {
@@ -66,8 +80,13 @@ function renderBackendReport(rep) {
     `<table class="be-table"><thead><tr><th>Symbol</th><th>Value</th><th>sd</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="be-sub">Cameras (focal length solved)</div>` +
     `<table class="be-table"><tbody>${camRows}</tbody></table>` +
+    auditHtml(rep) +
     list(rep.warnings, 'be-warn') + list(rep.notes, 'be-note') +
     `<div class="be-foot">sd is the statistical part only (Gauss-Newton); a symbol marked "not determined" has no data on it.</div>`;
+  el.querySelectorAll('.be-link').forEach(b => b.addEventListener('click', () => {
+    State.selectedCameraId = b.dataset.cam; State.selectedFeatureId = Number(b.dataset.feat);
+    refreshAllViews();
+  }));
 }
 
 let backendBusy = false;

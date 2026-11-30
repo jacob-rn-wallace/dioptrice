@@ -42,7 +42,7 @@ from typing import Any, Mapping
 import cv2
 import numpy as np
 
-from dioptrice import bundle, marks, model
+from dioptrice import bundle, linkaudit, marks, model
 
 INSTANCE = "STUDIO"
 GROUND = "ground_plane"
@@ -323,6 +323,7 @@ def prepare_problem(payload: Mapping[str, Any]) -> dict[str, Any]:
     focal: dict[str, float] = {}
     seeds: dict[str, bundle.CameraResult] = {}
     n_limbs = 0
+    origin: dict[tuple[str, str], dict[str, Any]] = {}  # (photo, library edge id) -> Studio feature info
     n_links: dict[str, int] = {}
     for cam in payload["cameras"]:
         cid = str(cam["id"])
@@ -335,6 +336,7 @@ def prepare_problem(payload: Mapping[str, Any]) -> dict[str, Any]:
             if key is None:
                 continue
             eid = model.feature_id(INSTANCE, corr["blockId"], key)
+            origin[(cid, eid)] = {"feature_id": f.get("id"), "block": corr["blockId"], "edge_index": int(corr["edgeIndex"])}
             edges[eid] = {
                 "visible": True,
                 "pending": False,
@@ -386,7 +388,7 @@ def prepare_problem(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise BridgeError("No marked edges are linked to model edges, so there is nothing to solve")
     return {
         "spec": spec, "k": k, "notes": notes, "mfs": mfs, "focal": focal, "seeds": seeds,
-        "n_links": n_links, "n_limbs": n_limbs,
+        "n_links": n_links, "n_limbs": n_limbs, "origin": origin, "mapping": mapping,
     }
 
 
@@ -438,6 +440,45 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
     except bundle.BundleError as exc:
         raise BridgeError(f"Solver could not start: {exc}") from exc
 
+    # ---- audit of the straight-edge links (mark identity is the main failure mode)
+    audit_out: dict[str, Any] = {"enabled": False, "excluded": [], "suspect": [], "rounds": 0, "warnings": []}
+    if payload.get("audit_links", True):
+        def resolve(files: list[marks.MarkFile], prev: bundle.ModelBundleResult) -> bundle.ModelBundleResult:
+            return bundle.solve_model_bundle(
+                spec, files, fix_instance_poses=True, focal_guesses=focal,
+                initial_dims=prev.dims, initial_cameras=prev.cameras,
+                options=bundle.BundleOptions(max_nfev=30),  # warm start: few iterations
+            )
+
+        reverse = {model.feature_id(INSTANCE, b, ek): (b, j) for (b, j), ek in prob["mapping"].items()}
+
+        def info(a: linkaudit.LinkAudit) -> dict[str, Any]:
+            o = prob["origin"].get((a.photo_id, a.edge_id), {})
+            alt = reverse.get(a.fits_instead) if a.fits_instead else None
+            return {
+                "camera": a.photo_id, "feature_id": o.get("feature_id"), "block": o.get("block"),
+                "edge_index": o.get("edge_index"), "rms_px2000": a.rms_px2000,
+                "fits_instead": None if alt is None else {"block": alt[0], "edge_index": alt[1]},
+            }
+
+        try:
+            aud = linkaudit.audit_and_resolve(spec, mfs, res, resolve)
+            res = aud.result
+            audit_out = {
+                "enabled": True,
+                "excluded": [info(a) for a in aud.excluded],
+                "suspect": [info(a) for a in aud.remaining if a.flagged],
+                "rounds": aud.rounds,
+                "warnings": aud.warnings,
+            }
+            if aud.excluded:
+                notes.append(
+                    f"{len(aud.excluded)} suspect link(s) fitted far worse than the rest and were left out of the "
+                    f"solution after {aud.rounds} round(s); check them (listed under audit)."
+                )
+        except bundle.BundleError as exc:
+            audit_out["warnings"] = [f"The link audit could not re-solve: {exc}"]
+
     # ---- results
     sym_out: dict[str, Any] = {}
     for name, s in symbols.items():
@@ -483,5 +524,6 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
         "notes": notes,
         "n_links": int(sum(n_links.values())),
         "n_horizons": n_limbs,
+        "audit": audit_out,
         "working_scale": k,
     }

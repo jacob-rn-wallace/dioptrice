@@ -334,7 +334,7 @@ def _studio_silo_payload(noise_px: float = 0.5, seed: int = 5):
             run = synthetic.visible_run(cam_syn, np.array(p0, float), np.array([*p1], float), tris, margin_px=8.0)  # visible part only
             if run is not None and np.linalg.norm(run[1] - run[0]) > 30:
                 n = rng.normal(0, noise_px, (2, 2))
-                feats.append({"x1": run[0][0] + n[0, 0], "y1": run[0][1] + n[0, 1], "x2": run[1][0] + n[1, 0],
+                feats.append({"id": 1000 * i + j, "x1": run[0][0] + n[0, 0], "y1": run[0][1] + n[0, 1], "x2": run[1][0] + n[1, 0],
                               "y2": run[1][1] + n[1, 1], "corr": {"blockId": "base", "edgeIndex": j}})
         for bid, P in solids.items():
             uv, dz = project(ext, f, w, h, P)
@@ -456,3 +456,30 @@ def test_cylinder_and_cone_added_in_the_studio_are_solved_from_their_outlines():
         s = rep["symbols"][name]
         assert s["status"] in ("determined", "weak"), (name, s)
         assert abs(s["value"] - truth[name]) < 0.03 * truth[name] + 0.005, (name, s["value"], truth[name])
+
+
+def test_backend_reports_and_survives_wrongly_linked_studio_edges():
+    """Three Studio edge links re-assigned to another edge of the same box (a mark-identity mistake)."""
+    truth, payload = _studio_silo_payload()
+    rng = np.random.default_rng(4)
+    cams = payload["cameras"]
+    wrong = set()
+    for ci in rng.permutation(len(cams))[:3]:
+        f = cams[ci]["features"][int(rng.integers(len(cams[ci]["features"])))]
+        used = {g["corr"]["edgeIndex"] for g in cams[ci]["features"]}
+        f["corr"] = {"blockId": "base", "edgeIndex": int(rng.choice([j for j in range(12) if j not in used]))}
+        wrong.add((cams[ci]["id"], f["id"]))
+    names = ("base_x", "base_z", "tank_r", "tank_h", "roof_h")
+    err = lambda rep: max(abs(rep["symbols"][n]["value"] - truth[n]) for n in names)  # noqa: E731
+    # default start (both, keep the better): the Studio's own camera poses carry the solve. Forcing a start
+    # from scratch is NOT robust to wrong links: its initial rotation estimate uses every mark.
+    plain = sb.solve_studio_project(dict(payload, audit_links=False))
+    audited = sb.solve_studio_project(payload)
+    flagged = {(l["camera"], l["feature_id"]) for l in audited["audit"]["excluded"] + audited["audit"]["suspect"]}
+    assert plain["audit"]["enabled"] is False
+    assert plain["overall_rms_px2000"] > 20.0  # the unaudited fit visibly does not fit (73 px when measured)
+    assert wrong <= flagged, (flagged, wrong)  # every wrong link is named to the user (measured: exactly these 3)
+    assert audited["overall_rms_px2000"] < 5.0 and err(audited) < 0.05, (audited["overall_rms_px2000"], err(audited))
+    assert any("suspect link" in n for n in audited["notes"])
+    row = audited["audit"]["excluded"][0]
+    assert row["block"] == "base" and row["rms_px2000"] > 8.0 and {"camera", "feature_id", "edge_index"} <= set(row)

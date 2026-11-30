@@ -970,3 +970,7 @@
   .be-list.be-warn { color: var(--amber); }
   .be-list.be-note { color: var(--text-secondary); }
   .be-foot { margin-top: 6px; font-size: 10px; color: var(--text-muted); line-height: 1.4; }
+
+  .be-link { background: none; border: 0; padding: 0; color: var(--rose); font: inherit; text-decoration: underline; cursor: pointer; }
+  .be-audit li { margin-bottom: 2px; color: var(--text-secondary); }
+  .be-foot.be-warn { color: var(--amber); }

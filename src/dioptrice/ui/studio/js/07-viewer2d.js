@@ -98,6 +98,8 @@ function render2DViewport() {
     const err = computeEdgeError(cam, feat);
     let col = '#94a3b8';
     if (err) col = State.showHeatmap ? getHeatmapColor(err.rms) : '#fbbf24';
+    const suspect = State.suspectLinks && State.suspectLinks.has(`${cam.id}|${feat.id}`);
+    if (suspect) col = '#f43f5e';
     if (isSel) col = '#22d3ee';
 
     ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
