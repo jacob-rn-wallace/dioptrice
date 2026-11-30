@@ -412,6 +412,35 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_facade(args: argparse.Namespace) -> int:
+    from dioptrice import facade_file
+
+    project = facade_file.load_facade(args.file)
+    if args.facade_cmd == "export":
+        summary = facade_file.export_library_files(project, args.out_dir)
+        print(f"Wrote model.json, studio-marks/ ({len(summary['photographs'])} photographs) and "
+              f"studio-export.json to {args.out_dir} (working scale x{summary['working_scale']:g})")
+        return 0
+    report = facade_file.solve_facade(project, seed_cameras=not args.no_seed)
+    print(f"Solved {report['n_links']} edge links and {report['n_horizons']} horizons; "
+          f"rms {report['overall_rms_px2000']:.2f} px (2000 px scale)")
+    for name, s in report["symbols"].items():
+        if s["status"] == "unused":
+            continue
+        sd = "" if s["sd"] is None else f" +- {s['sd']:.4g}"
+        print(f"  {name:<14} {s['value']:.5g}{sd}  [{s['status']}]")
+    for w in report["warnings"] + report["notes"]:
+        print("  note:", w)
+    if args.out:
+        Path(args.out).write_text(
+            json.dumps(facade_file.apply_result(project, report), indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"Wrote solved project to {args.out}")
+    if args.report:
+        Path(args.report).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dioptrice", description="Model-based photogrammetry")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -487,6 +516,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--port", type=int, default=8770)
     p_ui.add_argument("--no-browser", action="store_true")
     p_ui.set_defaults(func=_cmd_ui)
+
+    p_fac = sub.add_parser("facade", help="Solve or export a Dioptrice Studio project file (.facade)")
+    fsub = p_fac.add_subparsers(dest="facade_cmd", required=True)
+    p_fs = fsub.add_parser("solve", help="Solve a .facade project with the Python solver")
+    p_fs.add_argument("file")
+    p_fs.add_argument("-o", "--out", default=None, help="write the solved project to this .facade file")
+    p_fs.add_argument("--report", default=None, help="write the full report as JSON")
+    p_fs.add_argument("--no-seed", action="store_true", help="estimate cameras from scratch, ignoring stored poses")
+    p_fs.set_defaults(func=_cmd_facade)
+    p_fe = fsub.add_parser("export", help="Write model.json and mark files for the library's own tools")
+    p_fe.add_argument("file")
+    p_fe.add_argument("out_dir")
+    p_fe.set_defaults(func=_cmd_facade)
 
     return parser
 

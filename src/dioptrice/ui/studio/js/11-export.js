@@ -84,18 +84,24 @@ function exportGLTF() {
   showToast('Exported glTF 2.0 (facade_2026_model.gltf)');
 }
 
-function saveFacadeProject() {
-  const payload = {
+function buildFacadeProject() {
+  return {
     format: 'FacadeProject-2026',
     savedAt: new Date().toISOString(),
     symbols: State.symbols,
     blocks: State.blocks,
-    cameras: State.cameras.map(c => ({
-      id: c.id, ext: c.ext, defaultExt: c.defaultExt, locks: c.locks, intr: c.intr,
-      features: c.features || [], points: c.points || [], limbs: c.limbs || []
-    }))
+    cameras: State.cameras.map(c => {
+      const e = getPhotoEntry(c);   // photograph size, needed by the Python tools
+      return {
+        id: c.id, width: e.width, height: e.height, ext: c.ext, defaultExt: c.defaultExt, locks: c.locks, intr: c.intr,
+        features: c.features || [], points: c.points || [], limbs: c.limbs || []
+      };
+    })
   };
-  downloadTextFile('project.facade', JSON.stringify(payload, null, 2), 'application/json');
+}
+
+function saveFacadeProject() {
+  downloadTextFile('project.facade', JSON.stringify(buildFacadeProject(), null, 2), 'application/json');
   showToast('Saved project.facade');
 }
 

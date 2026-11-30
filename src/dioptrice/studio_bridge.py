@@ -264,8 +264,8 @@ def match_edges(
 # --------------------------------------------------------------------- solve
 
 
-def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Solve a Studio project on the Python backend.
+def prepare_problem(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a Studio payload into a spec, mark files and camera seeds (no solving).
 
     ``payload`` keys: ``symbols`` (name -> {value, isConst}), ``blocks`` (id -> {type,
     parentId, params, relation}), ``cameras`` (list of {id, width, height, ext, intr,
@@ -383,7 +383,18 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
             notes.append(f"Camera {cid!r}: radial distortion is ignored by the backend.")
     if not mfs:
         raise BridgeError("No marked edges are linked to model edges, so there is nothing to solve")
+    return {
+        "spec": spec, "k": k, "notes": notes, "mfs": mfs, "focal": focal, "seeds": seeds,
+        "n_links": n_links, "n_limbs": n_limbs,
+    }
 
+
+def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Solve a Studio project on the Python backend (payload as described in ``prepare_problem``)."""
+    prob = prepare_problem(payload)
+    symbols = payload["symbols"]
+    spec, k, notes, mfs = prob["spec"], prob["k"], prob["notes"], prob["mfs"]
+    focal, seeds, n_links, n_limbs = prob["focal"], prob["seeds"], prob["n_links"], prob["n_limbs"]
     try:
         use_seeds = bool(payload.get("seed_cameras", True)) and len(seeds) == len(mfs)
         res = bundle.solve_model_bundle(
