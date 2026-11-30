@@ -31,7 +31,7 @@ function addChildBlock(type) {
   const params = {};
   Object.entries(tmpl.defaultParams).forEach(([k, v]) => {
     const sn = `${name}_${k}`;
-    State.symbols[sn] = { name: sn, value: v, isConst: false };
+    State.symbols[sn] = { name: sn, value: v, isConst: !!(tmpl.lockedParams && tmpl.lockedParams.includes(k)) };
     params[k] = sn;
   });
   State.blocks[name] = {

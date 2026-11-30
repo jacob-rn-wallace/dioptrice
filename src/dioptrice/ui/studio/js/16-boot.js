@@ -11,6 +11,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initDefaultModelAndCameras();
     solveModelHierarchy();
     populateDefaultCorrespondences();
+  populateDefaultHorizons();
     State.groundTruth = captureSnapshot();
     bindEvents();
     solverLog('Dioptrice Studio ready (0.00 px RMS).', 'ok');

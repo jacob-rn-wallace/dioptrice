@@ -81,7 +81,9 @@
             <button class="dropdown-item" data-add-type="wedge">Wedge (Gable Roof)</button>
             <button class="dropdown-item" data-add-type="bay">Bay Prism (5-Sided)</button>
             <button class="dropdown-item" data-add-type="pyramid">Pyramid / Spire</button>
-            <button class="dropdown-item" data-add-type="dome">Dome (Hemisphere)</button>
+            <button class="dropdown-item" data-add-type="dome">Dome (Half Sphere)</button>
+            <button class="dropdown-item" data-add-type="cylinder">Cylinder</button>
+            <button class="dropdown-item" data-add-type="cone">Cone / Frustum</button>
           </div>
         </div>
       </div>
@@ -137,6 +139,7 @@
         <div class="hud-pill" id="hud-2d-tools">
           <button class="hud-btn active" data-tool="select" title="Select / Drag Endpoints / Shift+Click to Link (V)">Select (V)</button>
           <button class="hud-btn" data-tool="edge" title="Draw Edge Segment (E)">Edge (E)</button>
+          <button class="hud-btn" data-tool="horizon" title="Mark the outline (horizon) of a dome, cylinder or cone: select its block, click 5+ points along the outline, Enter or right-click finishes (H)">Horizon (H)</button>
           <button class="hud-btn" data-tool="point" title="Mark Feature Point (P)">Pt (P)</button>
           <button class="hud-btn" data-tool="mask" title="Soft Feathered Alpha Mask Brush (B)">Mask (B)</button>
           <button class="hud-btn" data-tool="eraser" title="Soft Mask Eraser (X)">Erase (X)</button>
@@ -526,7 +529,8 @@
 <script src="js/11-export.js"></script>
 <script src="js/12-project.js"></script>
 <script src="js/13-events.js"></script>
-<script src="js/14-backend.js"></script>
-<script src="js/15-boot.js"></script>
+<script src="js/14-horizon.js"></script>
+<script src="js/15-backend.js"></script>
+<script src="js/16-boot.js"></script>
 </body>
 </html>

@@ -1,6 +1,23 @@
 /* ============================================================================
    3. PARAMETRIC BLOCK TEMPLATES & HIERARCHY SOLVER
    ============================================================================ */
+// Upright round solid standing on y = 0 (display mesh only; no pickable edges, see 14-horizon.js).
+function buildRoundSolid(r0, r1, h, segs = 32) {
+  const vertices = [], faces = [];
+  for (let i = 0; i < segs; i++) { const t = 2 * Math.PI * i / segs; vertices.push([r0 * Math.cos(t), 0, r0 * Math.sin(t)]); }
+  for (let i = 0; i < segs; i++) { const t = 2 * Math.PI * i / segs; vertices.push([r1 * Math.cos(t), h, r1 * Math.sin(t)]); }
+  const bc = vertices.length; vertices.push([0, 0, 0]);
+  const tc = vertices.length; vertices.push([0, h, 0]);
+  for (let i = 0; i < segs; i++) {
+    const j = (i + 1) % segs;
+    faces.push([bc, j, i]);                                     // bottom cap (faces down)
+    if (r1 > 1e-9) { faces.push([i, j, segs + j], [i, segs + j, segs + i], [tc, segs + i, segs + j]); }
+    else faces.push([i, j, tc]);                                // full cone: one triangle to the apex
+  }
+  const r = Math.max(r0, r1);
+  return { vertices, faces, quads: [], edges: [], bbox: { minX:-r,maxX:r,minY:0,maxY:h,minZ:-r,maxZ:r } };
+}
+
 const BlockTemplates = {
   ground_plane: {
     label: 'Ground', defaultParams: {},
@@ -59,34 +76,33 @@ const BlockTemplates = {
     }
   },
   dome: {
-    label: 'Dome', defaultParams: { radius: 0.45, height: 0.45 },
+    label: 'Dome (Half Sphere)', defaultParams: { radius: 0.45 }, curved: 'sphere',
+    // A true half sphere. The mesh is for display only: a dome has no straight edges to mark,
+    // so it has no pickable edges; it is observed through its horizon (see 14-horizon.js).
     build(p) {
-      const r = Math.max(0.04, p.radius), h = Math.max(0.04, p.height);
-      const segs = 12, rings = 5, vertices = [], faces = [], edges = [];
+      const r = Math.max(0.04, p.radius), segs = 24, rings = 8, vertices = [], faces = [];
       for (let ri = 0; ri < rings; ri++) {
-        const phi = (ri / rings) * (Math.PI / 2), y = Math.sin(phi) * h, rr = Math.cos(phi) * r;
-        for (let si = 0; si < segs; si++) {
-          const th = (si / segs) * Math.PI * 2;
-          vertices.push([Math.cos(th)*rr, y, Math.sin(th)*rr]);
-        }
+        const phi = (ri / rings) * (Math.PI / 2), y = Math.sin(phi) * r, rr = Math.cos(phi) * r;
+        for (let si = 0; si < segs; si++) { const th = (si / segs) * Math.PI * 2; vertices.push([Math.cos(th) * rr, y, Math.sin(th) * rr]); }
       }
-      const apex = vertices.length; vertices.push([0, h, 0]);
+      const apex = vertices.length; vertices.push([0, r, 0]);
       for (let ri = 0; ri < rings; ri++) {
         for (let si = 0; si < segs; si++) {
-          const ns = (si + 1) % segs, a = ri*segs + si, b = ri*segs + ns;
-          edges.push([a, b]);
-          if (ri < rings - 1) {
-            const c = (ri+1)*segs + ns, d = (ri+1)*segs + si;
-            faces.push([a, d, c], [a, c, b]);
-            if (si % 2 === 0) edges.push([a, d]);
-          } else {
-            faces.push([a, apex, b]);
-            if (si % 2 === 0) edges.push([a, apex]);
-          }
+          const ns = (si + 1) % segs, a = ri * segs + si, b = ri * segs + ns;
+          if (ri < rings - 1) { const c = (ri + 1) * segs + ns, d = (ri + 1) * segs + si; faces.push([a, d, c], [a, c, b]); }
+          else faces.push([a, apex, b]);
         }
       }
-      return { vertices, faces, quads: [], edges, bbox: { minX:-r,maxX:r,minY:0,maxY:h,minZ:-r,maxZ:r } };
+      return { vertices, faces, quads: [], edges: [], bbox: { minX:-r,maxX:r,minY:0,maxY:r,minZ:-r,maxZ:r } };
     }
+  },
+  cylinder: {
+    label: 'Cylinder', defaultParams: { radius: 0.35, height: 0.9 }, curved: 'cylinder',
+    build(p) { return buildRoundSolid(Math.max(0.04, p.radius), Math.max(0.04, p.radius), Math.max(0.04, p.height)); }
+  },
+  cone: {
+    label: 'Cone / Frustum', defaultParams: { radius: 0.35, top_radius: 0, height: 0.8 }, lockedParams: ['top_radius'], curved: 'cone',
+    build(p) { return buildRoundSolid(Math.max(0.04, p.radius), Math.max(0, p.top_radius), Math.max(0.04, p.height)); }
   }
 };
 

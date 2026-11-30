@@ -44,6 +44,7 @@ function resetDemoProject() {
   initDefaultModelAndCameras();
   solveModelHierarchy();
   populateDefaultCorrespondences();
+  populateDefaultHorizons();
   State.selectedBlockId = 'main';
   State.selectedCameraId = State.cameras[0].id;
   State.selectedEdge = null;

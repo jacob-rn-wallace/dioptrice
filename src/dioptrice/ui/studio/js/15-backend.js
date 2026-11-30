@@ -17,7 +17,8 @@ function buildBackendPayload() {
       const e = getPhotoEntry(c);
       return {
         id: c.id, width: e.width, height: e.height, ext: c.ext, intr: c.intr, locks: c.locks,
-        features: (c.features || []).map(f => ({ x1: f.x1, y1: f.y1, x2: f.x2, y2: f.y2, corr: f.corr || null }))
+        features: (c.features || []).map(f => ({ x1: f.x1, y1: f.y1, x2: f.x2, y2: f.y2, corr: f.corr || null })),
+        limbs: (c.limbs || []).map(l => ({ blockId: l.blockId, points: l.points }))
       };
     })
   };

@@ -92,7 +92,7 @@ function saveFacadeProject() {
     blocks: State.blocks,
     cameras: State.cameras.map(c => ({
       id: c.id, ext: c.ext, defaultExt: c.defaultExt, locks: c.locks, intr: c.intr,
-      features: c.features || [], points: c.points || []
+      features: c.features || [], points: c.points || [], limbs: c.limbs || []
     }))
   };
   downloadTextFile('project.facade', JSON.stringify(payload, null, 2), 'application/json');

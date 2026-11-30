@@ -172,11 +172,13 @@ def _validate_face_name(face: str) -> None:
         raise ModelError(f"Invalid face name {face!r}; expected e.g. 'f+x' or 'f-z'")
 
 
-_KINDS = ("box", "cylinder", "wedge", "pyramid", "bay", "dome")
+_KINDS = ("box", "cylinder", "wedge", "pyramid", "bay", "dome", "cone")
 _PARAM_KINDS: dict[str, tuple[str, ...]] = {
     "bay": ("x0", "z0", "x1", "z1", "y"),
     "dome": ("radius",),
+    "cone": ("radius", "top_radius", "height"),  # frustum; top_radius 0 is a full cone
 }
+_UPRIGHT_CYLINDER_PARAMS = ("radius", "height")  # a cylinder given ``params`` stands on its -y face
 _BOUNDS = ("MIN", "CTR", "MAX")
 LIMB_FEATURE = "limb"
 
@@ -270,9 +272,10 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
 
         size: tuple[str | float, ...] = ()
         params: dict[str, str | float] = {}
-        if kind in _PARAM_KINDS:
+        upright_cyl = kind == "cylinder" and "params" in pdata
+        if kind in _PARAM_KINDS or upright_cyl:
             raw_params = pdata.get("params")
-            need = _PARAM_KINDS[kind]
+            need = _PARAM_KINDS[kind] if kind in _PARAM_KINDS else _UPRIGHT_CYLINDER_PARAMS
             if not isinstance(raw_params, Mapping) or set(raw_params) != set(need):
                 raise ModelError(
                     f"Primitive {pname!r} ({kind}) must define 'params' with exactly {list(need)}"
@@ -356,6 +359,11 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
         if pn not in primitives:
             raise ModelError(f"Feature references unknown primitive {pn!r}")
         _validate_feature_name(primitives[pn].kind, ft)
+        if is_round_upright(primitives[pn]) and not ft.startswith("f"):
+            raise ModelError(
+                f"{pn!r} ({primitives[pn].kind}): only face-centre features f[+-][xyz] exist; "
+                "its outline is observed through horizon points"
+            )
         features.append((pn, ft))
 
     spec = ModelSpec(
@@ -451,7 +459,16 @@ def primitive_size(spec: ModelSpec, dims: Mapping[str, float], prim_name: str) -
     if prim.kind == "dome":
         r = primitive_params(spec, dims, prim_name)["radius"]
         return np.array([2.0 * r, r, 2.0 * r], dtype=float)
+    if is_round_upright(prim):
+        p = primitive_params(spec, dims, prim_name)
+        r = max(p["radius"], p.get("top_radius", 0.0))
+        return np.array([2.0 * r, p["height"], 2.0 * r], dtype=float)
     return np.asarray([_num(dims, v) for v in prim.size], dtype=float)
+
+
+def is_round_upright(prim: PrimitiveSpec) -> bool:
+    """True for a cone or a cylinder given ``params``: round solids that stand on their -y face."""
+    return prim.kind == "cone" or (prim.kind == "cylinder" and bool(prim.params))
 
 
 def _bound(extent: float, which: str) -> float:
@@ -633,7 +650,7 @@ def model_edges(
             for sx in ("-", "+"):
                 for sy in ("-", "+"):
                     out[(pn, f"ez_{sx}{sy}")] = (corners[f"c{sx}{sy}-"], corners[f"c{sx}{sy}+"])
-        elif prim.kind == "cylinder":
+        elif prim.kind == "cylinder" and not prim.params:
             for ax in ("x", "y"):
                 for sg in ("-", "+"):
                     p0 = xform(R, t, feature_local(spec, dims, pn, f"r{sg}{ax}-z"))
@@ -657,7 +674,23 @@ def primitive_faces(
     callers that need them. Dome faces are a tessellation of the half sphere for
     drawing only (the model itself treats the dome as a true sphere).
     """
-    kind = spec.primitives[prim_name].kind
+    prim = spec.primitives[prim_name]
+    kind = prim.kind
+    if is_round_upright(prim):
+        p = primitive_params(spec, dims, prim_name)
+        r0, r1, h = p["radius"], p.get("top_radius", p["radius"]), p["height"]
+        th = np.linspace(0.0, 2.0 * math.pi, dome_segments, endpoint=False)
+        bot = np.array([[r0 * math.cos(t), -0.5 * h, r0 * math.sin(t)] for t in th])
+        top = np.array([[r1 * math.cos(t), 0.5 * h, r1 * math.sin(t)] for t in th])
+        n = dome_segments
+        out: list[np.ndarray] = [bot[::-1]]
+        if r1 > 1e-12:
+            out.append(top)
+        for i in range(n):
+            j = (i + 1) % n
+            quad = np.array([bot[i], bot[j], top[j], top[i]])
+            out.append(quad if r1 > 1e-12 else np.array([bot[i], bot[j], top[0]]))
+        return out
     if kind in _FACE_TABLE:
         verts = np.array(
             [feature_local(spec, dims, prim_name, nm) for nm in _VERTEX_NAMES[kind]], dtype=float
@@ -771,6 +804,55 @@ def dome_horizon_runs(
     return runs
 
 
+def model_round_limbs(
+    spec: ModelSpec,
+    dims: Mapping[str, float],
+    pose: tuple[np.ndarray, np.ndarray] | None = None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Outline data of every upright cylinder and cone, keyed ``(primitive, "limb")``.
+
+    Each value has ``centre`` (bounding-box centre, mm), ``up`` (unit axis), ``height``,
+    ``r0`` (bottom radius) and ``r1`` (top radius). The solid is the convex hull of the
+    bottom circle (at ``centre - up * height / 2``) and the top circle; its silhouette in
+    an image is the hull of the two projected circles.
+    """
+    norm_pose = _normalize_pose(pose)
+    frames = primitive_frames(spec, dims)
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for pn, prim in spec.primitives.items():
+        if not is_round_upright(prim):
+            continue
+        p = primitive_params(spec, dims, pn)
+        R, t = frames[pn]
+        c, up = t.copy(), R @ np.array([0.0, 1.0, 0.0])
+        if norm_pose is not None:
+            c = norm_pose[0] @ c + norm_pose[1]
+            up = norm_pose[0] @ up
+        out[(pn, LIMB_FEATURE)] = {
+            "centre": c,
+            "up": up,
+            "height": p["height"],
+            "r0": p["radius"],
+            "r1": p.get("top_radius", p["radius"]),
+        }
+    return out
+
+
+def round_outline_points(limb: Mapping[str, Any], n: int = 128) -> np.ndarray:
+    """Points on the bottom and top circles of a round solid, shape ``(2 n, 3)`` (model frame)."""
+    up = np.asarray(limb["up"], dtype=float)
+    a = np.cross(up, [0.0, 0.0, 1.0] if abs(up[2]) < 0.9 else [1.0, 0.0, 0.0])
+    a /= np.linalg.norm(a)
+    b = np.cross(up, a)
+    th = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    ring = np.outer(np.cos(th), a) + np.outer(np.sin(th), b)
+    c = np.asarray(limb["centre"], dtype=float)
+    h = float(limb["height"])
+    return np.vstack(
+        [c - 0.5 * h * up + limb["r0"] * ring, c + 0.5 * h * up + limb["r1"] * ring]
+    )
+
+
 def dome_limb_valid(
     cam_centre: np.ndarray,
     ray_dir: np.ndarray,
@@ -814,6 +896,12 @@ def feature_label(spec: ModelSpec, instance: str, prim_name: str, feat: str) -> 
         return pair[1] if sign == "+" else pair[0]
 
     kind = spec.primitives[prim_name].kind
+    if feat == LIMB_FEATURE and kind in ("cylinder", "cone"):
+        return (
+            f"{instance} {prim_name}: the OUTLINE of the {kind}: click 5 or more points along "
+            "its silhouette (the sides and the visible rim arcs where the surface turns away "
+            "from the camera), not painted lines"
+        )
     if feat == LIMB_FEATURE:
         return (
             f"{instance} {prim_name}: the HORIZON of the dome: click 5 or more points along "

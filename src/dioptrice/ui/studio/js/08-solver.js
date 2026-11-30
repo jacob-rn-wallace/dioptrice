@@ -5,7 +5,7 @@ function captureSnapshot() {
   return JSON.stringify({
     symbols: State.symbols,
     blocks: State.blocks,
-    cameras: State.cameras.map(c => ({ id: c.id, ext: c.ext, defaultExt: c.defaultExt, locks: c.locks, intr: c.intr, features: c.features, points: c.points }))
+    cameras: State.cameras.map(c => ({ id: c.id, ext: c.ext, defaultExt: c.defaultExt, locks: c.locks, intr: c.intr, features: c.features, points: c.points, limbs: c.limbs || [] }))
   });
 }
 
@@ -24,7 +24,8 @@ function restoreSnapshot(jsonStr) {
       locks: sc.locks || { X: false, Y: false, Z: false, RX: false, RY: false, RZ: false },
       intr: sc.intr,
       features: sc.features || [],
-      points: sc.points || []
+      points: sc.points || [],
+      limbs: sc.limbs || []
     };
   });
   if (!State.cameras.some(c => c.id === State.selectedCameraId)) {

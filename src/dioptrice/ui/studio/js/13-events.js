@@ -53,7 +53,7 @@ function bindEvents() {
               State.cameras = cams.map(c => ({
                 id: c.id, ext: c.ext, defaultExt: c.defaultExt || { ...c.ext },
                 locks: c.locks || { X:false, Y:false, Z:false, RX:false, RY:false, RZ:false },
-                intr: c.intr, features: c.features || [], points: c.points || []
+                intr: c.intr, features: c.features || [], points: c.points || [], limbs: c.limbs || []
               }));
               State.photoCache = {};
               State.selectedCameraId = State.cameras[0]?.id || '';
@@ -76,7 +76,7 @@ function bindEvents() {
               id: file.name, customImage: im, ext: { ...ext }, defaultExt: { ...ext },
               locks: { X:false, Y:false, Z:false, RX:false, RY:false, RZ:false },
               intr: { u0:im.naturalWidth/2, v0:im.naturalHeight/2, f:Math.round(im.naturalWidth*1.15), a:1, cx:im.naturalWidth/2, cy:im.naturalHeight/2, k1:0, k2:0 },
-              features: [], points: []
+              features: [], points: [], limbs: []
             };
             State.cameras.push(cam); selectCamera(cam.id); showToast(`Imported "${file.name}"`);
           };
@@ -269,7 +269,7 @@ function bindEvents() {
     return { cx, cy, ix: (cx - tr.ox) / tr.scale, iy: (cy - tr.oy) / tr.scale, scale: tr.scale };
   };
 
-  c2.addEventListener('contextmenu', e => e.preventDefault());
+  c2.addEventListener('contextmenu', e => { e.preventDefault(); if (State.activeTool === 'horizon') finishHorizon(); });
   c2.addEventListener('auxclick', e => { if (e.button === 1) e.preventDefault(); });
   c2.addEventListener('wheel', e => {
     e.preventDefault();
@@ -355,6 +355,8 @@ function bindEvents() {
       window.addEventListener('mouseup', onU);
       return;
     }
+
+    if (State.activeTool === 'horizon') { horizonClick(cam, pt); return; }
 
     if (State.activeTool === 'point') {
       pushUndo('Add Feature Point');
@@ -584,7 +586,14 @@ function bindEvents() {
     }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     const k = e.key.toLowerCase();
-    if (k === 'v') setActiveTool('select');
+    if (State.activeTool === 'horizon') {
+      if (e.key === 'Enter') { e.preventDefault(); finishHorizon(); return; }
+      if (e.key === 'Escape' && cancelHorizon(false)) return;
+      if (e.key === 'Backspace' && cancelHorizon(true)) { e.preventDefault(); return; }
+      if (e.key === 'Delete' && deleteHorizonOfSelectedBlock()) return;
+    }
+    if (k === 'h') setActiveTool('horizon');
+    else if (k === 'v') setActiveTool('select');
     else if (k === 'e') setActiveTool('edge');
     else if (k === 'p') setActiveTool('point');
     else if (k === 'b') setActiveTool('mask');

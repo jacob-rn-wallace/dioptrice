@@ -24,6 +24,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+sys.path.insert(0, str(ROOT / "tests"))
+import synthetic  # noqa: E402
 from dioptrice import model, studio_bridge as sb  # noqa: E402
 from dioptrice.ui import create_workbench_server  # noqa: E402
 from dioptrice.ui.server import STUDIO_DIR  # noqa: E402
@@ -161,9 +163,9 @@ def test_studio_project_round_trips_through_the_backend_solver():
             bad.append((name, s["value"], t))
     assert not bad, f"dimensions off truth by more than 1 percent: {bad}"
 
-    # the dome mesh edges cannot be observed by the backend: radius honestly not determined
-    assert rep["symbols"]["dome_r"]["status"] == "not determined"
-    assert any("dome" in n for n in rep["notes"])
+    # the dome is observed through its horizon points (the demo marks them in every view that shows it)
+    assert rep["n_horizons"] >= 6 and rep["symbols"]["dome_r"]["status"] == "determined"
+    assert abs(rep["symbols"]["dome_r"]["value"] - truth["dome_r"]["value"]) < 0.02 * truth["dome_r"]["value"]
     assert rep["symbols"]["main_y"]["status"] == "locked"
 
     for cid, c in rep["cameras"].items():
@@ -235,9 +237,9 @@ def test_studio_backend_button_calls_the_server_and_renders_the_report():
     start = out.index(marker) + len(marker)
     res = json.loads(html.unescape(out[start : out.index("</pre>", start)]))
     assert res.get("got") and "exception" not in res, res
-    assert res["undetermined"] == 1  # only the dome radius (the Studio has no horizon tool yet)
+    assert res["undetermined"] == 0  # the dome is determined through its horizon marks
     assert res["maxErrPct"] < 0.5, res  # determined dimensions recovered from the perturbed start
-    assert abs(res["domeKept"] - 1.15) < 1e-9  # an undetermined symbol keeps the user's value
+    assert abs(res["domeKept"] - 1.0) < 0.02  # the dome radius is recovered (it started 15 percent off)
     assert res["undo"] == 1 and res["btnText"] == "Solve with uncertainties"
 
 
@@ -256,3 +258,185 @@ def test_backend_solves_from_scratch_without_the_studio_camera_poses():
     tc = {c["id"]: c for c in data["truthCams"]}
     assert all(abs(c["intr"]["f"] - tc[cid]["f"]) < 0.03 * tc[cid]["f"] for cid, c in rep["cameras"].items())
     assert any("from scratch" in n for n in rep["notes"])
+
+
+def _studio_silo_payload(noise_px: float = 0.5, seed: int = 5):
+    """A Studio-format project built here, independently of the library's own projection code.
+
+    Base box (half extents x, z; height y locked), a cylinder tank on it and a cone roof on that.
+    The box is observed through its edges; the cylinder and cone only through outline points.
+    """
+    from scipy.spatial import ConvexHull
+
+    truth = {"base_x": 1.3, "base_y": 0.9, "base_z": 1.0, "tank_r": 0.55, "tank_h": 1.4, "roof_top": 0.0, "roof_h": 0.75}
+    guess = {k: (v if k in ("base_y", "roof_top") else 1.2 * v) for k, v in truth.items()}
+    symbols = {k: {"name": k, "value": guess[k], "isConst": k in ("base_y", "roof_top")} for k in truth}
+    ax = {"constrained": True, "blockBound": "CTR", "parentBound": "CTR", "value": 0}
+    on_top = {**ax, "blockBound": "MIN", "parentBound": "MAX"}
+
+    def rel():
+        return {"axisAligned": True, "twirl": {"enabled": False}, "tx": ax, "ty": on_top, "tz": ax}
+
+    def blk(i, t, parent, params):
+        return {"id": i, "type": t, "parentId": parent, "params": params, "relation": rel()}
+
+    blocks = {
+        "ground_plane": {**blk("ground_plane", "ground_plane", None, {}), "relation": rel()},
+        "base": blk("base", "box", "ground_plane", {"x": "base_x", "y": "base_y", "z": "base_z"}),
+        "tank": blk("tank", "cylinder", "base", {"radius": "tank_r", "height": "tank_h"}),
+        "roof": blk("roof", "cone", "tank", {"radius": "tank_r", "top_radius": "roof_top", "height": "roof_h"}),
+    }
+    # world geometry at the TRUTH values (the marks come from the truth); the payload's symbols are 20% off
+    def box_edges(x, y, z):
+        c = [(sx * x, sy * y, sz * z) for sy in (0, 1) for sz in (-1, 1) for sx in (-1, 1)]
+        pairs = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+        return [[list(c[i]), list(c[j])] for i, j in pairs]
+
+    def world_edges(v):
+        return {"ground_plane": [], "base": box_edges(v["base_x"], v["base_y"], v["base_z"]), "tank": [], "roof": []}
+
+    def ring(cy, r, n=96):
+        th = np.linspace(0, 2 * np.pi, n, endpoint=False)
+        return np.column_stack([r * np.cos(th), np.full(n, cy), r * np.sin(th)])
+
+    def project(ext, f, w, h, P):
+        Rcw = sb.studio_rotation(ext["RX"], ext["RY"], ext["RZ"])
+        Pc = (np.asarray(P) - [ext["X"], ext["Y"], ext["Z"]]) @ Rcw  # camera-to-world transpose
+        return np.column_stack([w / 2 + f * Pc[:, 0] / -Pc[:, 2], h / 2 - f * Pc[:, 1] / -Pc[:, 2]]), -Pc[:, 2]
+
+    rng = np.random.default_rng(seed)
+    t = truth
+    y_tank0, y_roof0 = t["base_y"], t["base_y"] + t["tank_h"]
+    solids = {
+        "tank": np.vstack([ring(y_tank0, t["tank_r"]), ring(y_roof0, t["tank_r"])]),
+        "roof": np.vstack([ring(y_roof0, t["tank_r"]), [[0.0, y_roof0 + t["roof_h"], 0.0]]]),
+    }
+    cams = []
+    for i, (az, el, dist) in enumerate([(30, 12, 6.0), (95, 18, 6.5), (160, 10, 6.0), (215, 25, 7.0), (275, 14, 6.5), (330, 20, 6.0)]):
+        a, e = np.radians(az), np.radians(el)
+        target = np.array([0.0, 1.5, 0.0])
+        eye = target + dist * np.array([np.sin(a) * np.cos(e), np.sin(e), np.cos(a) * np.cos(e)])
+        z = (eye - target) / np.linalg.norm(eye - target)
+        ext = {"X": eye[0], "Y": eye[1], "Z": eye[2], "RX": float(np.degrees(-np.arcsin(z[1]))),
+               "RY": float(np.degrees(np.arctan2(z[0], z[2]))), "RZ": 0.0}
+        f, w, h = 800.0, 768, 512
+        feats, limbs = [], []
+        for j, (p0, p1) in enumerate(world_edges(truth)["base"]):
+            uv, dz = project(ext, f, w, h, [p0, p1])
+            if np.all(dz > 0.2) and np.all((uv[:, 0] > 8) & (uv[:, 0] < w - 8) & (uv[:, 1] > 8) & (uv[:, 1] < h - 8)):
+                n = rng.normal(0, noise_px, (2, 2))
+                feats.append({"x1": uv[0, 0] + n[0, 0], "y1": uv[0, 1] + n[0, 1], "x2": uv[1, 0] + n[1, 0],
+                              "y2": uv[1, 1] + n[1, 1], "corr": {"blockId": "base", "edgeIndex": j}})
+        for bid, P in solids.items():
+            uv, dz = project(ext, f, w, h, P)
+            hv = uv[ConvexHull(uv).vertices]
+            pick = synthetic.outline_clicks(hv, 10) + rng.normal(0, noise_px, (10, 2))
+            if np.all(dz > 0.2) and np.all((pick[:, 0] > 0) & (pick[:, 0] < w) & (pick[:, 1] > 0) & (pick[:, 1] < h)):
+                limbs.append({"blockId": bid, "points": [{"x": float(a), "y": float(b)} for a, b in pick]})
+        cams.append({"id": f"S{i}.png", "width": w, "height": h, "ext": ext, "intr": {"f": f, "u0": w / 2, "v0": h / 2},
+                     "locks": {}, "features": feats, "limbs": limbs})
+    return truth, {"symbols": symbols, "blocks": blocks, "cameras": cams, "world_edges": world_edges(guess)}
+
+
+def test_bridge_recovers_cylinder_and_cone_from_outline_points():
+    truth, payload = _studio_silo_payload()
+    assert sum(len(c["limbs"]) for c in payload["cameras"]) >= 8
+    # the marks come from the truth, but the payload's geometry is 20 percent off: fix the matching
+    # by building the Studio edges from the payload's own (guess) symbols, as the page would
+    rep = sb.solve_studio_project(dict(payload, seed_cameras=False))
+    assert rep["n_horizons"] >= 8 and rep["horizon_rms_px2000"] < 3.0
+    for name in ("base_x", "base_z", "tank_r", "tank_h", "roof_h"):
+        s = rep["symbols"][name]
+        assert s["status"] in ("determined", "weak"), (name, s)
+        assert abs(s["value"] - truth[name]) < 0.05 * truth[name] + 0.02, (name, s["value"], truth[name])
+    assert rep["symbols"]["base_y"]["status"] == "locked"
+
+
+def _studio_eval(js_body: str, budget_ms: int = 25000):
+    """Run ``js_body`` (an async function body that fills ``out``) inside the real Studio page."""
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    if chrome is None:
+        return None
+    script = (
+        '<pre id="hzout">PENDING</pre><script>(async () => { const sleep = ms => new Promise(r => setTimeout(r, ms)); const out = {};'
+        " try { while (!(typeof State !== 'undefined' && State.cameras.length && typeof horizonClick === 'function')) await sleep(50);"
+        " await sleep(300);\n" + js_body + "\n } catch (e) { out.exception = String(e && e.stack || e); }"
+        " document.getElementById('hzout').textContent = 'JSON' + JSON.stringify(out); })();</script>"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        site = Path(tmp) / "studio"
+        shutil.copytree(STUDIO_DIR, site)
+        idx = site / "index.html"
+        idx.write_text(idx.read_text(encoding="utf-8").replace("</body>", script + "</body>"), encoding="utf-8")
+        dom = subprocess.run(
+            [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp}/prof",
+             f"--virtual-time-budget={budget_ms}", "--dump-dom", idx.as_uri()],
+            capture_output=True, text=True, timeout=120,
+        ).stdout
+    marker = '<pre id="hzout">JSON'
+    start = dom.index(marker) + len(marker)
+    return json.loads(html.unescape(dom[start : dom.index("</pre>", start)]))
+
+
+def test_horizon_tool_marks_replaces_cancels_and_undoes():
+    out = _studio_eval("""
+      const cam = State.cameras[0];
+      State.selectedCameraId = cam.id; State.selectedBlockId = 'dome';
+      out.initial = cam.limbs.filter(l => l.blockId === 'dome').length;
+      setActiveTool('horizon');
+      const pts = syntheticHorizon(cam, 'dome', 7);
+      pts.forEach(p => horizonClick(cam, { ix: p.x, iy: p.y }));
+      out.pending = State.pendingHorizon.points.length;
+      cancelHorizon(true); out.afterBackspace = State.pendingHorizon.points.length;
+      horizonClick(cam, { ix: pts[6].x, iy: pts[6].y }); finishHorizon();
+      const mine = cam.limbs.filter(l => l.blockId === 'dome');
+      out.afterFinish = mine.length; out.points = mine[0].points.length; out.err = limbError(cam, mine[0]).max;
+      State.selectedBlockId = 'main'; horizonClick(cam, { ix: 5, iy: 5 }); out.refusedOnBox = State.pendingHorizon === null;
+      State.selectedBlockId = 'dome'; horizonClick(cam, { ix: 5, iy: 5 }); horizonClick(cam, { ix: 9, iy: 9 }); finishHorizon();
+      out.tooFewKept = !!State.pendingHorizon; cancelHorizon(false);
+      performUndo(); out.afterUndo = cam.limbs.filter(l => l.blockId === 'dome').length;
+      out.edgesOnDome = SolvedBlocks.dome.localGeom.edges.length;
+    """)
+    if out is None:
+        return  # no browser available: skipped
+    assert "exception" not in out, out
+    assert out["initial"] == 1  # the demo project already carries horizon marks
+    assert out["pending"] == 7 and out["afterBackspace"] == 6
+    assert out["afterFinish"] == 1 and out["points"] == 7  # replaced, not duplicated
+    assert out["err"] < 1e-6  # clicks lie on the predicted horizon
+    assert out["refusedOnBox"] and out["tooFewKept"]
+    assert out["afterUndo"] == 1 and out["edgesOnDome"] == 0  # a dome has no pickable edges
+
+
+def test_cylinder_and_cone_added_in_the_studio_are_solved_from_their_outlines():
+    out = _studio_eval("""
+      const truth = {};
+      State.selectedBlockId = 'roof';
+      addChildBlock('cylinder'); const cyl = State.selectedBlockId;
+      State.symbols[cyl + '_radius'].value = 0.2; State.symbols[cyl + '_height'].value = 0.5;
+      addChildBlock('cone'); const cone = State.selectedBlockId;
+      State.symbols[cone + '_radius'].value = 0.2; State.symbols[cone + '_height'].value = 0.4;
+      out.coneTopLocked = State.symbols[cone + '_top_radius'].isConst && State.symbols[cone + '_top_radius'].value === 0;
+      solveModelHierarchy();
+      State.cameras.forEach(c => { c.limbs = []; });
+      populateDefaultHorizons();
+      out.horizons = State.cameras.map(c => c.limbs.map(l => l.blockId));
+      out.outlines = [cyl, cone].map(id => predictedOutline(State.cameras[0], id).length);
+      Object.keys(State.symbols).forEach(n => { truth[n] = State.symbols[n].value; });
+      Object.values(State.symbols).forEach(s => { if (!s.isConst) s.value *= 1.15; });
+      out.names = { cyl, cone }; out.truth = truth;
+      out.payload = buildBackendPayload();
+    """, budget_ms=40000)
+    if out is None:
+        return  # no browser available: skipped
+    assert "exception" not in out, out
+    assert out["coneTopLocked"] and all(n == 1 for n in out["outlines"])
+    cyl, cone = out["names"]["cyl"], out["names"]["cone"]
+    assert sum(cyl in h and cone in h for h in out["horizons"]) >= 3, out["horizons"]
+    rep = sb.solve_studio_project(dict(out["payload"], seed_cameras=False))
+    assert rep["n_horizons"] >= 9
+    truth = out["truth"]
+    for name in (f"{cyl}_radius", f"{cyl}_height", f"{cone}_height", "dome_r", "main_x", "tower_y"):
+        s = rep["symbols"][name]
+        assert s["status"] in ("determined", "weak"), (name, s)
+        assert abs(s["value"] - truth[name]) < 0.03 * truth[name] + 0.005, (name, s["value"], truth[name])

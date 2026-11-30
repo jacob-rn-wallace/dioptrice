@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
+from scipy.spatial import ConvexHull, QhullError
 
 from dioptrice import marks, model, refobj
 from dioptrice.marks import MarkFile
@@ -345,6 +346,44 @@ def dome_limb_residual(
     )
     phi = math.atan2(math.sqrt(cross[0] ** 2 + cross[1] ** 2 + cross[2] ** 2), float(d @ S))
     return (phi - math.asin(radius / D)) * f_px * nd * nd
+
+
+def round_limb_residuals(
+    R: np.ndarray,
+    t: np.ndarray,
+    f_px: float,
+    cx: float,
+    cy: float,
+    limb: Mapping[str, Any],
+    pts: np.ndarray,
+    n: int = 128,
+) -> np.ndarray:
+    """Signed pixel distances of clicked outline points from a round solid's silhouette.
+
+    The solid (upright cylinder, cone or frustum) is the convex hull of its bottom and top
+    circles, so its silhouette is the convex hull of the two projected circles (each sampled
+    at ``n`` points: with ``n = 128`` the polygon sags under 0.1 px on a 300 px radius). The
+    residual is positive outside the silhouette, negative inside, and zero on the outline.
+    A solid behind or around the camera returns a large penalty.
+    """
+    pts = np.asarray(pts, dtype=float).reshape(-1, 2)
+    P = model.round_outline_points(limb, n)
+    Xc = P @ np.asarray(R, dtype=float).T + np.asarray(t, dtype=float)
+    if np.any(Xc[:, 2] <= 1.0):
+        return np.full(len(pts), 1e3)
+    uv = np.column_stack([f_px * Xc[:, 0] / Xc[:, 2] + cx, f_px * Xc[:, 1] / Xc[:, 2] + cy])
+    try:
+        hull = ConvexHull(uv)
+    except QhullError:
+        return np.full(len(pts), 1e3)
+    A = uv[hull.vertices]
+    E = np.roll(A, -1, axis=0) - A
+    L2 = np.maximum(np.sum(E * E, axis=1), 1e-12)
+    d = pts[:, None, :] - A[None, :, :]
+    tpar = np.clip(np.sum(d * E[None], axis=2) / L2[None, :], 0.0, 1.0)
+    dist = np.linalg.norm(pts[:, None, :] - (A[None] + tpar[..., None] * E[None]), axis=2).min(axis=1)
+    inside = np.all(hull.equations[:, :2] @ pts.T + hull.equations[:, 2:3] <= 0.0, axis=0)
+    return np.where(inside, -dist, dist)
 
 
 def _seed_reference_cameras(
@@ -1166,10 +1205,12 @@ def solve_model_bundle(
 
     point_map = _match_model_points(spec, pts_obs)
     edge_map = _match_model_edges(spec, edge_obs)
+    _d0 = spec.initial_dims()
+    round_pns = {pn for (pn, _) in model.model_round_limbs(spec, _d0)}
     limb_lookup = {
         model.feature_id(ins, pn, model.LIMB_FEATURE): (ins, pn)
         for ins in spec.instances
-        for (pn, _) in model.model_limbs(spec, spec.initial_dims())
+        for pn in sorted({k[0] for k in model.model_limbs(spec, _d0)} | round_pns)
     }
     limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids)
 
@@ -1386,8 +1427,21 @@ def solve_model_bundle(
             # Dome horizon (limb) residuals: one pixel residual per clicked point
             if mod_limb_terms:
                 limbs_local = model.model_limbs(spec, d)
+                round_local = model.model_round_limbs(spec, d)
                 for ci, ins, pn, lpts in mod_limb_terms:
                     R_i, t_i = poses[ins]
+                    if pn in round_pns:
+                        lm = round_local[(pn, model.LIMB_FEATURE)]
+                        lw = dict(lm, centre=R_i @ lm["centre"] + t_i, up=R_i @ lm["up"])
+                        out.extend(
+                            (
+                                round_limb_residuals(
+                                    R_cams[ci], t_cams[ci], f_cams[ci], cx_cams[ci], cy_cams[ci], lw, lpts
+                                )
+                                * sc2000[ci]
+                            ).tolist()
+                        )
+                        continue
                     c_loc, rad, _ = limbs_local[(pn, model.LIMB_FEATURE)]
                     c_w = R_i @ c_loc + t_i
                     for xy in lpts:
@@ -1557,8 +1611,21 @@ def solve_model_bundle(
     n_bad_limb = 0
     if mod_limb_terms:
         limbs_final = model.model_limbs(spec, final_dims)
+        round_final = model.model_round_limbs(spec, final_dims)
         for ci, ins, pn, lpts in mod_limb_terms:
             R_i, t_i = final_poses[ins]
+            if pn in round_pns:
+                lm = round_final[(pn, model.LIMB_FEATURE)]
+                lw = dict(lm, centre=R_i @ lm["centre"] + t_i, up=R_i @ lm["up"])
+                Rc, tc = cv2.Rodrigues(C0[ci, :3])[0], C0[ci, 3:6]
+                rr = round_limb_residuals(
+                    Rc, tc, math.exp(float(C0[ci, 6])),
+                    posed_sizes[ci][0] / 2.0 + float(C0[ci, 7]),
+                    posed_sizes[ci][1] / 2.0 + float(C0[ci, 8]), lw, lpts,
+                ) * sc2000[ci]
+                limb_err2.extend((rr * rr).tolist())
+                per_cam_err2[ci].extend((rr * rr).tolist())
+                continue
             c_loc, rad, up_loc = limbs_final[(pn, model.LIMB_FEATURE)]
             c_w, up_w = R_i @ c_loc + t_i, R_i @ up_loc
             Rc, tc = cv2.Rodrigues(C0[ci, :3])[0], C0[ci, 3:6]

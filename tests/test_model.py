@@ -179,9 +179,9 @@ def test_cylinder_primitive_attach_and_edges():
 
 def test_unsupported_primitive_raises_honest_error():
     bad = {
-        "name": "cone_obj",
+        "name": "torus_obj",
         "dims": {"d": 50.0, "h": 100.0},
-        "primitives": {"c": {"type": "cone", "size": ["d", "d", "h"]}},
+        "primitives": {"c": {"type": "torus", "size": ["d", "d", "h"]}},
     }
     raised = False
     try:

@@ -25,10 +25,10 @@ Frames and conventions:
 Honest limits (reported to the caller, never hidden):
 - Twirl and free (3-DOF) rotations are not supported by the library yet and are
   rejected with the names of the blocks.
-- A Studio dome is a faceted mesh; the library dome is a true half sphere with one
-  radius, observed through its horizon. Marks linked to dome mesh edges (and to the
-  ground plane) are dropped and counted, and the dome radius is reported as not
-  determined unless horizon marks exist (the Studio has no horizon tool yet).
+- Dome, cylinder and cone have no straight edges: they are observed through horizon
+  (outline) points, ``cameras[].limbs = [{blockId, points: [{x, y}, ...]}]``. Without
+  horizon marks their dimensions are reported as not determined. Marks linked to the
+  ground plane, or to the mesh edges of an old faceted dome, are dropped and counted.
 - Per-camera locks, radial distortion and a ``dome_h`` height are ignored.
 - A bay's extents assume ``x0 >= x1``, as the Studio's own mesh does.
 """
@@ -48,7 +48,8 @@ INSTANCE = "STUDIO"
 GROUND = "ground_plane"
 _D = np.diag([1.0, -1.0, -1.0])
 _NAME = re.compile(r"^[A-Za-z_]\w*$")
-_SUPPORTED = ("box", "wedge", "pyramid", "bay", "dome")
+_SUPPORTED = ("box", "wedge", "pyramid", "bay", "dome", "cylinder", "cone")
+_ROUND = ("dome", "cylinder", "cone")  # observed through horizon (outline) points
 
 
 class BridgeError(ValueError):
@@ -177,6 +178,13 @@ def build_spec(
             }
         elif t == "bay":
             prim = {"type": "bay", "params": {k: sym(p[k]) for k in ("x0", "z0", "x1", "z1", "y")}}
+        elif t == "cylinder":
+            prim = {"type": "cylinder", "params": {"radius": sym(p["radius"]), "height": sym(p["height"])}}
+        elif t == "cone":
+            prim = {
+                "type": "cone",
+                "params": {k: sym(p[k]) for k in ("radius", "top_radius", "height")},
+            }
         else:  # dome
             prim = {"type": "dome", "params": {"radius": sym(p["radius"])}}
             if "height" in p:
@@ -195,7 +203,8 @@ def build_spec(
     for name in used:
         s = symbols[name]
         v = k * float(s["value"])
-        if not v > 0.0:
+        # a locked symbol may be 0 (a cone's top radius); free symbols are solved in log space
+        if v < 0.0 or (v == 0.0 and not s.get("isConst", False)):
             raise BridgeError(f"Symbol {name!r} must be positive, got {float(s['value'])}")
         if s.get("isConst", False):
             dims[name] = v
@@ -312,6 +321,7 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
     mfs: list[marks.MarkFile] = []
     focal: dict[str, float] = {}
     seeds: dict[str, bundle.CameraResult] = {}
+    n_limbs = 0
     n_links: dict[str, int] = {}
     for cam in payload["cameras"]:
         cid = str(cam["id"])
@@ -333,6 +343,20 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
                 ],
             }
         n_links[cid] = len(edges)
+        for lb in cam.get("limbs", []):
+            bid = lb.get("blockId")
+            pts = lb.get("points", [])
+            if blocks.get(bid, {}).get("type") not in _ROUND:
+                notes.append(f"Camera {cid!r}: a horizon on {bid!r} was ignored (not a dome, cylinder or cone).")
+            elif len(pts) < 3:
+                notes.append(f"Camera {cid!r}: horizon on {bid!r} has {len(pts)} point(s); at least 3 are needed.")
+            else:
+                edges[model.feature_id(INSTANCE, bid, model.LIMB_FEATURE)] = {
+                    "visible": True,
+                    "pending": False,
+                    "points": [{"x": float(q["x"]), "y": float(q["y"])} for q in pts],
+                }
+                n_limbs += 1
         if not edges:
             continue
         mfs.append(
@@ -406,17 +430,21 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
             "rms_px2000": float(cr.rms_px2000),
             "n_links": n_links.get(cid, 0),
         }
+        if res.limb_rms_px2000 is not None:
+            cams_out[cid]["limb_rms_px2000"] = res.limb_rms_px2000
     not_posed = [str(c["id"]) for c in payload["cameras"] if str(c["id"]) not in cams_out]
     if not_posed:
         notes.append("Not posed (fewer than 3 usable marked edges): " + ", ".join(not_posed))
     return {
         "ok": True,
         "overall_rms_px2000": res.edge_rms_px2000,
+        "horizon_rms_px2000": res.limb_rms_px2000,
         "symbols": sym_out,
         "cameras": cams_out,
         "not_posed": not_posed,
         "warnings": list(res.warnings),
         "notes": notes,
         "n_links": int(sum(n_links.values())),
+        "n_horizons": n_limbs,
         "working_scale": k,
     }

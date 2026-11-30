@@ -57,8 +57,7 @@ const State = {
     spire_y:  { name: 'spire_y',  value: 0.85, isConst: false },
     west_w:   { name: 'west_w',   value: 0.52, isConst: false },
     west_y:   { name: 'west_y',   value: 0.95, isConst: false },
-    dome_r:   { name: 'dome_r',   value: 0.48, isConst: false },
-    dome_h:   { name: 'dome_h',   value: 0.46, isConst: false }
+    dome_r:   { name: 'dome_r',   value: 0.48, isConst: false }
   },
 
   blocks: {},
@@ -106,7 +105,7 @@ function initDefaultModelAndCameras() {
     tower:     blk('tower', 'box', 'main', { x: 'tower_w', y: 'tower_y', z: 'tower_w' }, rel(['MIN', 'MAX'], onFloor, CC)),
     spire:     blk('spire', 'pyramid', 'tower', { x: 'tower_w', y: 'spire_y', z: 'tower_w' }, rel(CC, onTop, CC)),
     west_wing: blk('west_wing', 'box', 'main', { x: 'west_w', y: 'west_y', z: 'west_w' }, rel(['MAX', 'MIN'], onFloor, CC)),
-    dome:      blk('dome', 'dome', 'west_wing', { radius: 'dome_r', height: 'dome_h' }, rel(CC, onTop, CC))
+    dome:      blk('dome', 'dome', 'west_wing', { radius: 'dome_r' }, rel(CC, onTop, CC))
   };
 
   const lookAtCam = (id, eye, target, f = 800) => {
@@ -118,7 +117,7 @@ function initDefaultModelAndCameras() {
       id, ext: { ...ext }, defaultExt: { ...ext },
       locks: { X: false, Y: false, Z: false, RX: false, RY: false, RZ: false },
       intr: { u0: 384.0, v0: 256.0, f, a: 1.0, cx: 384.0, cy: 256.0, k1: 0, k2: 0 },
-      features: [], points: []
+      features: [], points: [], limbs: []
     };
   };
   State.cameras = [

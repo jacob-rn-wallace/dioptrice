@@ -446,3 +446,12 @@ def compare_cameras(
         "max_rot_deg": max_r,
         "ok": ok,
     }
+
+
+def outline_clicks(poly: np.ndarray, n: int) -> np.ndarray:
+    """``n`` points spaced evenly by arc length along a closed polygon (like clicks along an outline)."""
+    P = np.vstack([poly, poly[:1]])
+    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    targets = np.linspace(0.0, s[-1], n, endpoint=False) + 0.5 * s[-1] / n
+    return np.column_stack([np.interp(targets, s, P[:, 0]), np.interp(targets, s, P[:, 1])])

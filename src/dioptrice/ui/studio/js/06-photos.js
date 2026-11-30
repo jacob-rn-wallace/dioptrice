@@ -285,6 +285,17 @@ function populateDefaultCorrespondences() {
   });
 }
 
+function populateDefaultHorizons() {
+  solveModelHierarchy();
+  State.cameras.forEach(cam => {
+    cam.limbs = [];
+    curvedBlocks().forEach(b => {
+      const pts = syntheticHorizon(cam, b.id, 8);
+      if (pts) cam.limbs.push({ id: State.nextFeatureId++, blockId: b.id, points: pts });
+    });
+  });
+}
+
 function sobelSnapPoint(cam, ix, iy) {
   if (!State.sobelSnap) return [ix, iy];
   const entry = getPhotoEntry(cam);

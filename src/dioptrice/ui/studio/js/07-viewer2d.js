@@ -18,6 +18,7 @@ function sync2DContextBar() {
 }
 
 function setActiveTool(tool) {
+  if (tool !== 'horizon') State.pendingHorizon = null;
   State.activeTool = tool;
   document.querySelectorAll('#hud-2d-tools [data-tool]').forEach(b => b.classList.toggle('active', b.dataset.tool === tool));
   document.getElementById('hud-2d-brush').classList.toggle('show', tool === 'mask' || tool === 'eraser');
@@ -87,6 +88,8 @@ function render2DViewport() {
       });
     });
   }
+
+  drawHorizonOverlay(ctx, cam, scale);
 
   // Marked 2D Edges with Per-Edge Equation 5.4 Error Heatmap
   ctx.lineCap = 'round';
