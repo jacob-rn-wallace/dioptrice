@@ -57,3 +57,28 @@ def test_when_many_links_are_wrong_the_audit_says_the_fit_cannot_be_trusted():
     a = linkaudit.solve_with_audit(spec, bad_files)
     assert any("cannot be trusted" in w for w in a.warnings), a.warnings
     assert len(a.excluded) <= int(0.15 * 52) + 1  # never strips more than the budget
+
+
+def test_wrong_links_no_longer_break_the_from_scratch_initial_estimate():
+    """5 of 52 links wrong, plain solve, no audit, nothing but the library's own camera estimate.
+
+    Before the rotation estimate was made robust (truncated cost, inlier refit) this ended with a worst
+    dimension error of 75 mm; measured now: 1.2 mm. The bound is 5 mm.
+    """
+    spec, truth, mfs, _ = silo._build(31)
+    bad_files, wrong = synthetic.mislink_edges(mfs, 5, seed=9)
+    assert len(wrong) == 5
+    res = bundle.solve_model_bundle(spec, bad_files)
+    assert _worst(res, truth, spec.free_symbols()) < 5.0
+    # the fit is visibly bad (the wrong marks do not fit), so nobody can mistake it for a good one
+    assert res.edge_rms_px2000 > 20.0
+
+
+def test_every_wrong_link_is_caught_from_scratch():
+    """4 wrong links: measured 4/4 caught, no good mark dropped, worst error 4.1 -> 0.4 mm."""
+    spec, truth, mfs, _ = silo._build(31)
+    bad_files, wrong = synthetic.mislink_edges(mfs, 4, seed=3)
+    a = linkaudit.solve_with_audit(spec, bad_files)
+    ex = {(x.photo_id, x.edge_id) for x in a.excluded}
+    assert set(wrong) <= ex and len(ex - set(wrong)) <= 1, (ex, wrong)
+    assert _worst(a.result, truth, spec.free_symbols()) < 1.5

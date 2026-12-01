@@ -483,3 +483,25 @@ def test_backend_reports_and_survives_wrongly_linked_studio_edges():
     assert any("suspect link" in n for n in audited["notes"])
     row = audited["audit"]["excluded"][0]
     assert row["block"] == "base" and row["rms_px2000"] > 8.0 and {"camera", "feature_id", "edge_index"} <= set(row)
+
+
+def test_backend_from_scratch_start_survives_wrongly_linked_studio_edges():
+    """Same three wrong links, but with the start forced from scratch (the Studio's poses ignored).
+
+    Before the initial estimate was made robust this fitted at 91 px with no recovery.
+    """
+    truth, payload = _studio_silo_payload()
+    rng = np.random.default_rng(4)
+    cams = payload["cameras"]
+    wrong = set()
+    for ci in rng.permutation(len(cams))[:3]:
+        f = cams[ci]["features"][int(rng.integers(len(cams[ci]["features"])))]
+        used = {g["corr"]["edgeIndex"] for g in cams[ci]["features"]}
+        f["corr"] = {"blockId": "base", "edgeIndex": int(rng.choice([j for j in range(12) if j not in used]))}
+        wrong.add((cams[ci]["id"], f["id"]))
+    rep = sb.solve_studio_project(dict(payload, seed_cameras=False))
+    flagged = {(l["camera"], l["feature_id"]) for l in rep["audit"]["excluded"] + rep["audit"]["suspect"]}
+    assert wrong <= flagged, (flagged, wrong)
+    assert rep["overall_rms_px2000"] < 5.0
+    for name in ("base_x", "base_z", "tank_r", "tank_h", "roof_h"):
+        assert abs(rep["symbols"][name]["value"] - truth[name]) < 0.05, name

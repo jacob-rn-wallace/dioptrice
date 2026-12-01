@@ -993,6 +993,7 @@ def facade_initial_estimate(
     cam_vecs: dict[str, np.ndarray] = {}
     R_init: dict[str, np.ndarray] = {}
     m0_cache: dict[tuple[str, str], np.ndarray] = {}
+    inl_eids: dict[str, set[str]] = {}
 
     for pid in sorted(edge_obs):
         obs = {eid: seg for eid, seg in edge_obs[pid].items() if eid in edge_map}
@@ -1002,6 +1003,7 @@ def facade_initial_estimate(
         f_px = float((focal_guesses or {}).get(pid, 1.5 * max(w, h)))
         cx, cy = w / 2.0, h / 2.0
         pairs: list[tuple[np.ndarray, np.ndarray]] = []
+        pair_eids: list[str] = []
         for eid, (p1, p2) in obs.items():
             r1 = np.array([p1[0] - cx, p1[1] - cy, f_px], dtype=float)
             r2 = np.array([p2[0] - cx, p2[1] - cy, f_px], dtype=float)
@@ -1017,30 +1019,38 @@ def facade_initial_estimate(
             vn = float(np.linalg.norm(v_world))
             if vn > 1e-12:
                 pairs.append((m0, v_world / vn))
+                pair_eids.append(eid)
         if len(pairs) < 3:
             continue
 
-        best_rv = np.zeros(3, dtype=float)
-        best_cost = math.inf
-        # Yaw-only seeds get stuck in local minima for cameras that pitch or roll (the cost
-        # is 0 at the true rotation but 0.02 to 0.5 at those minima), so also try
-        # deterministic random rotations and stop as soon as the cost is numerically zero.
+        # Rotation from edge directions (eq. 5.8), robust to wrongly linked edges. A plain least-squares
+        # minimum is dragged by wrong marks, so candidates from many starts are scored by a truncated cost
+        # (each mark costs at most tau^2, MSAC), then refined on the marks that candidate explains. tau is
+        # about 6 degrees because the focal length is only a guess here (it is solved later in the bundle):
+        # a wrong guess alone leaves clean marks several degrees off. Yaw-only starts get stuck for cameras
+        # that pitch or roll, hence the random rotations.
+        M = np.array([m0 for m0, _ in pairs], dtype=float)
+        V = np.array([v for _, v in pairs], dtype=float)
+
+        def rot_res(rv: np.ndarray, M: np.ndarray = M, V: np.ndarray = V) -> np.ndarray:
+            R, _ = cv2.Rodrigues(rv)
+            return np.einsum("ij,ij->i", M, V @ R.T)
+
+        tau = 0.1
         seed_rng = np.random.default_rng(0)
         seeds = [np.array([0.0, yaw, 0.0]) for yaw in (0.0, math.pi / 2.0, math.pi, -math.pi / 2.0)]
         seeds += [seed_rng.normal(size=3) * 1.5 for _ in range(40)]
+        best_cost, best_rv = math.inf, np.zeros(3, dtype=float)
         for rv0 in seeds:
-            if best_cost < 1e-12 * len(pairs):
-                break
-
-            def rot_res(rv: np.ndarray) -> np.ndarray:
-                R, _ = cv2.Rodrigues(rv)
-                return np.asarray([float(m0 @ (R @ v)) for m0, v in pairs], dtype=float)
-
-            sol = least_squares(rot_res, rv0, max_nfev=150)
-            c = float(sol.cost)
-            if c < best_cost:
-                best_cost = c
-                best_rv = sol.x.copy()
+            sol = least_squares(rot_res, rv0, loss="soft_l1", f_scale=0.05, max_nfev=100)
+            cost = float(np.sum(np.minimum(rot_res(sol.x) ** 2, tau * tau)))
+            if cost < best_cost:
+                best_cost, best_rv = cost, sol.x.copy()
+        inl = np.abs(rot_res(best_rv)) < tau
+        if int(inl.sum()) >= 3:
+            best_rv = least_squares(lambda rv: rot_res(rv)[inl], best_rv, max_nfev=100).x
+            inl = np.abs(rot_res(best_rv)) < tau
+        inl_eids[pid] = {e for e, ok in zip(pair_eids, inl) if ok} if int(inl.sum()) >= 3 else set(pair_eids)
         R_best, _ = cv2.Rodrigues(best_rv)
         R_init[pid] = R_best
 
@@ -1071,7 +1081,7 @@ def facade_initial_estimate(
         best_R = R_init[pid]
         best_t = np.array([0.0, 0.0, 1500.0])
         best_err = math.inf
-        obs_eids = [eid for eid in edge_obs[pid] if (pid, eid) in m0_cache]
+        obs_eids = [eid for eid in edge_obs[pid] if (pid, eid) in m0_cache and eid in inl_eids.get(pid, ())]
         for F_mat in flips:
             Rc = R_init[pid] @ F_mat
             # Linear eq. 5.9 for camera translation t alone (per camera)
@@ -1092,7 +1102,7 @@ def facade_initial_estimate(
                 if (Rc @ cen + tc_try)[2] <= 50.0:
                     continue
                 C_try = -Rc.T @ tc_try
-                err_sum = 0.0
+                errs_e: list[float] = []
                 for eid in obs_eids:
                     ins, pn, ek = edge_map[eid]
                     p0_m, p1_m = sample_edges[(pn, ek)]
@@ -1102,7 +1112,9 @@ def facade_initial_estimate(
                     r1, r2 = facade_edge_residuals_rt(
                         p0_w, p1_w - p0_w, Rc, C_try, f_px, cx, cy, edge_obs[pid][eid]
                     )
-                    err_sum += r1 * r1 + r2 * r2
+                    errs_e.append(r1 * r1 + r2 * r2)
+                # trimmed: ignore the worst fifth (wrong links must not decide the camera flip)
+                err_sum = float(np.sum(sorted(errs_e)[: max(3, int(0.8 * len(errs_e)))]))
                 if err_sum < best_err:
                     best_err = err_sum
                     best_R = Rc
@@ -1131,7 +1143,7 @@ def facade_initial_estimate(
         (ci_, edge_map[eid], m0_cache[(pid, eid)])
         for ci_, pid in enumerate(posed)
         for eid in edge_obs[pid]
-        if (pid, eid) in m0_cache
+        if (pid, eid) in m0_cache and eid in inl_eids.get(pid, ())
     ]
     s2_cam = np.asarray([o[0] for o in s2_obs], dtype=int)
     s2_m0 = np.asarray([o[2] for o in s2_obs], dtype=float).reshape(-1, 3)
@@ -1172,6 +1184,8 @@ def facade_initial_estimate(
         bounds=(lo2, hi2),
         max_nfev=300,
         jac_sparsity=S2.tocsr(),
+        loss="soft_l1",  # wrong links that still pass the rotation test (a parallel edge) must not dominate
+        f_scale=0.05 * float(np.median([np.linalg.norm(b - a) for a, b in sample_edges.values()] or [1.0])),
     )
     ts_fit, dims_fit = unpack_step2(sol2.x)
 
