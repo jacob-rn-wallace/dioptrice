@@ -13,7 +13,7 @@
 <div id="bar">
  <label class="btn">Photo…<input id="file" type="file" accept="image/*" hidden></label>
  <button id="bBack">◀ Back</button><button id="bNot" class="warn">Not visible (N)</button><button id="bSkip">Skip (S)</button><button id="bUndo">Undo (⌫)</button>
- <span style="color:#9ab">wheel = zoom, drag = pan, click = place point; edges: click 2+ points then Enter; N = not visible, S = skip, Backspace = undo.</span>
+ <span style="color:#9ab">wheel or - / = = zoom, drag = pan, click = place point; edges: click 2+ points then Enter; N = not visible, S = skip, Backspace = undo.</span>
 </div>
 <div id="main"><canvas id="cv"></canvas><div id="side"></div></div><canvas id="ref" width="260" height="130"></canvas>
 <div id="stat">load a photo</div>
@@ -89,7 +89,7 @@ cv.addEventListener('wheel', e => { e.preventDefault(); const r = cv.getBounding
 cv.addEventListener('mousedown', e => { drag = {x: e.clientX, y: e.clientY, vx: V.x, vy: V.y, moved: false} });
 addEventListener('mousemove', e => { if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true; if (drag.moved) { V.x = drag.vx + dx; V.y = drag.vy + dy; draw() } });
 addEventListener('mouseup', e => { if (!drag) return; const d = drag; drag = null; if (d.moved) return; const r = cv.getBoundingClientRect(); place((e.clientX - r.left - V.x) / V.s, (e.clientY - r.top - V.y) / V.s) });
-addEventListener('keydown', e => { if (e.target.tagName === 'SELECT') return; const k = e.key.toLowerCase(); if (k === 'n') notVis(); else if (k === 's') skip(); else if (e.key === 'Enter') finishEdge(); else if (e.key === 'Backspace') { e.preventDefault(); undo() } else if (k === 'b' && F.length) { cur = (cur + F.length - 1) % F.length; side(); draw() } });
+addEventListener('keydown', e => { if (e.target.tagName === 'SELECT') return; if (e.ctrlKey || e.metaKey || e.altKey) return; if (e.key === '=' || e.key === '+' || e.key === '-' || e.key === '_') { e.preventDefault(); const r = cv.getBoundingClientRect(), mx = r.width / 2, my = r.height / 2, z = (e.key === '=' || e.key === '+') ? 1.25 : 0.8; V.x = mx - (mx - V.x) * z; V.y = my - (my - V.y) * z; V.s *= z; draw(); return } const k = e.key.toLowerCase(); if (k === 'n') notVis(); else if (k === 's') skip(); else if (e.key === 'Enter') finishEdge(); else if (e.key === 'Backspace') { e.preventDefault(); undo() } else if (k === 'b' && F.length) { cur = (cur + F.length - 1) % F.length; side(); draw() } });
 $('bNot').onclick = notVis; $('bSkip').onclick = skip; $('bUndo').onclick = undo; $('bBack').onclick = () => { if (!F.length) return; cur = (cur + F.length - 1) % F.length; side(); draw() };
 $('file').onchange = e => {
   const f = e.target.files[0]; if (!f) return; name = f.name; const im = new Image();

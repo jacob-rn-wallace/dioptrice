@@ -319,7 +319,7 @@
       </span>
     </div>
     <div class="canvas-wrap"><canvas id="cvw"></canvas></div>
-    <div id="world-bar">Orbit: drag | Pan: Shift+drag | Zoom: wheel | Click camera frustum or 3D edge</div>
+    <div id="world-bar">Orbit: drag | Pan: Shift+drag | Zoom: wheel or - / = | Click camera frustum or 3D edge</div>
   </div>
 
   <!-- Bottom Center Forms (Features/Model & Camera Form) -->
@@ -1645,8 +1645,34 @@ $('local-file').onchange = e => {
   im.src = URL.createObjectURL(f);
 };
 
+let hoverPane = null;  // 'v0', 'v1' or 'world': the canvas the pointer last entered
+[['cv1', 'v0'], ['cv2', 'v1'], ['cvw', 'world']].forEach(([id, name]) =>
+  $(id).addEventListener('mouseenter', () => { hoverPane = name; }));
+
+// Keyboard zoom: '=' or '+' in, '-' out, about the centre of the pane under the pointer.
+function keyboardZoom(zoomIn) {
+  if (hoverPane === 'world') {
+    APP.world.lookCam = null;
+    APP.world.dist *= zoomIn ? 0.87 : 1.15;
+    drawWorldViewer();
+    return;
+  }
+  const vIdx = hoverPane === 'v1' ? 1 : (hoverPane === 'v0' ? 0 : APP.activeViewer);
+  if (vIdx === 1 && !APP.dualView) return;
+  const v = APP.viewers[vIdx], cv = $(vIdx === 0 ? 'cv1' : 'cv2');
+  const r = cv.getBoundingClientRect(), mx = r.width / 2, my = r.height / 2;
+  const k = zoomIn ? 1.25 : 0.8;
+  v.cam.x = mx - (mx - v.cam.x) * k;
+  v.cam.y = my - (my - v.cam.y) * k;
+  v.cam.s *= k;
+  drawImageViewer(vIdx);
+}
+
 window.addEventListener('keydown', e => {
   if (['INPUT', 'SELECT'].includes(e.target.tagName)) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === '=' || e.key === '+') { e.preventDefault(); keyboardZoom(true); return; }
+  if (e.key === '-' || e.key === '_') { e.preventDefault(); keyboardZoom(false); return; }
   const k = e.key.toLowerCase();
   if (APP.tool === 'limb' && APP.viewers[APP.activeViewer].pendingLimb) {
     if (k === 'enter') { e.preventDefault(); finishLimb(APP.activeViewer); return; }

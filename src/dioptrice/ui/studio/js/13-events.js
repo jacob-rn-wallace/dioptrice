@@ -574,6 +574,23 @@ function bindEvents() {
     document.getElementById('solver-log').innerHTML = '';
   });
 
+  // Keyboard zoom: '=' or '+' in, '-' out, on the viewport the pointer last entered (2D by default).
+  let hoverView = '2d';
+  c2.addEventListener('mouseenter', () => { hoverView = '2d'; });
+  c3.addEventListener('mouseenter', () => { hoverView = '3d'; });
+  function keyboardZoom(zoomIn) {
+    if (hoverView === '3d') {
+      World3D.radius = Math.max(2.0, Math.min(28.0, World3D.radius * (zoomIn ? 0.91 : 1.1)));
+      render3DViewport();
+      return;
+    }
+    const v = State.view2D, prevZ = v.zoom;
+    const nextZ = Math.max(0.4, Math.min(10.0, prevZ * (zoomIn ? 1.15 : 0.87)));
+    const ratio = nextZ / prevZ;  // about the viewport centre, so pan scales with zoom
+    v.panX *= ratio; v.panY *= ratio; v.zoom = nextZ;
+    render2DViewport();
+  }
+
   // Keyboard shortcuts
   window.addEventListener('keydown', e => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -585,6 +602,10 @@ function bindEvents() {
       e.preventDefault(); performRedo(); return;
     }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === '=' || e.key === '+') { e.preventDefault(); keyboardZoom(true); return; }
+      if (e.key === '-' || e.key === '_') { e.preventDefault(); keyboardZoom(false); return; }
+    }
     const k = e.key.toLowerCase();
     if (State.activeTool === 'horizon') {
       if (e.key === 'Enter') { e.preventDefault(); finishHorizon(); return; }
