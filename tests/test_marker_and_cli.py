@@ -313,3 +313,26 @@ def test_cli_multiset_filters_and_downrank_path():
         assert "overall_component_rms_px2000" in solved
         assert solved["points"] and all(k.startswith("objset:OBJ_") for k in solved["points"])
         assert "objset:DROP_BAD" not in solved["points"]
+
+
+def test_marker_outlines_and_feature_types():
+    from dioptrice.marker import server as ms
+    feats = [["P1", "Outline", "corner 1", [40, 20]], ["P2", "Outline", "corner 2", [90, 20]],
+             ["KEY_E", "Keys", "key", [10, 10], "point"], ["X_E", "Keys", "edge", [10, 50, 30, 50]]]
+    name, title, f, o = ms._load_feature_set({"name": "s", "features": feats}, None)
+    assert o == []
+    spec = {"name": "s", "features": feats,
+            "outlines": [{"name": "plate", "points": ["P1", "P2"], "closed": True}]}
+    _, _, _, o = ms._load_feature_set(spec, None)
+    assert o == [{"name": "plate", "points": ["P1", "P2"], "closed": True}]
+    try:
+        ms._load_feature_set({**spec, "outlines": [{"points": ["NOPE"]}]}, None)
+        raise AssertionError("unknown outline id accepted")
+    except ValueError:
+        pass
+    with tempfile.TemporaryDirectory() as d:
+        srv, cfg = create_marker_server(spec, project_root=d)
+        html = ms._render_html(cfg).decode()
+        srv.server_close()
+    assert '"closed": true' in html and "/*OUTLINES*/" not in html
+    assert '["KEY_E", "Keys", "key", [10, 10], "point"]' in html

@@ -19,9 +19,13 @@
 <div id="stat">load a photo</div>
 <script>
 const F = /*FEATURES*/[];
+const OUTLINES = /*OUTLINES*/[];
 const $ = i => document.getElementById(i), cv = $('cv'), g = cv.getContext('2d'), rc = $('ref').getContext('2d');
 let photo = null, name = '', pts = {}, order = [], cur = 0, V = {s: 1, x: 0, y: 0, set: false}, drag = null, saveT = null;
-const isEdge = i => F[i] && (F[i][0].includes('_E') || F[i][0].includes('_e'));
+// Feature type: optional fifth element 'edge' or 'point'; without it, an id containing _E or _e is an edge (legacy fallback).
+const edgeByName = i => F[i] && (F[i][0].includes('_E') || F[i][0].includes('_e'));
+const isEdge = i => F[i] && (F[i][4] === 'edge' ? true : F[i][4] === 'point' ? false : edgeByName(i));
+const schem = f => f[3].length >= 4 ? [(f[3][0] + f[3][2]) / 2, (f[3][1] + f[3][3]) / 2] : [f[3][0], f[3][1]];
 const ptsOf = id => { const p = pts[id]; return Array.isArray(p) ? p : p ? [p] : [] };
 const SERVER = location.protocol.startsWith('http');
 function size() { cv.width = cv.clientWidth; cv.height = cv.clientHeight; if (photo && !V.set) { V.s = Math.min(cv.width / photo.width, cv.height / photo.height); V.x = (cv.width - photo.width * V.s) / 2; V.y = (cv.height - photo.height * V.s) / 2; V.set = true } draw() }
@@ -55,14 +59,24 @@ function draw() {
     }
   });
   rc.fillStyle = '#222'; rc.fillRect(0, 0, 260, 130);
+  const idx = {}; F.forEach((f, i) => idx[f[0]] = i);
+  OUTLINES.forEach(o => {
+    const hot = F[cur] && o.points.includes(F[cur][0]), ps = o.points.filter(id => idx[id] !== undefined), n = o.closed ? ps.length : ps.length - 1;
+    for (let k = 0; k < n; k++) {
+      const a = F[idx[ps[k]]], b = F[idx[ps[(k + 1) % ps.length]]], A = schem(a), B = schem(b);
+      rc.strokeStyle = ptsOf(a[0]).length && ptsOf(b[0]).length ? '#3f6' : hot ? '#fe0' : '#667'; rc.lineWidth = hot ? 1.5 : 1;
+      rc.beginPath(); rc.moveTo(A[0], A[1]); rc.lineTo(B[0], B[1]); rc.stroke();
+    }
+  });
   F.forEach((f, i) => {
     rc.fillStyle = ptsOf(f[0]).length ? '#3f6' : '#aaa';
     if (i === cur) rc.fillStyle = '#fe0';
+    if (f[3].length >= 4) { rc.strokeStyle = rc.fillStyle; rc.lineWidth = i === cur ? 4 : 2.5; rc.beginPath(); rc.moveTo(f[3][0], f[3][1]); rc.lineTo(f[3][2], f[3][3]); rc.stroke(); return }
     rc.beginPath(); rc.arc(f[3][0], f[3][1], i === cur ? 5 : 2.5, 0, 7); rc.fill();
   });
   rc.fillStyle = '#9ab'; rc.font = '10px sans-serif'; rc.fillText('schematic (not to scale)', 8, 122);
   const n = F.filter(f => ptsOf(f[0]).length).length, v = F.filter(f => pts[f[0]] === null).length;
-  $('stat').textContent = photo && F.length ? name + ': ' + n + ' placed, ' + v + ' not visible, next: ' + F[cur][0] + ' – ' + F[cur][2] : 'load a photo';
+  $('stat').textContent = photo && F.length ? name + ': ' + n + ' placed, ' + v + ' not visible, next: ' + F[cur][0] + ' – ' + F[cur][2] + (isEdge(cur) ? ' [edge: click 2+ points, Enter' + (F[cur][4] === undefined ? '; edge because the id contains _E/_e' : '') + ']' : '') : 'load a photo';
 }
 function nextPending() { for (let k = 1; k <= F.length; k++) { const j = (cur + k) % F.length; if (pts[F[j][0]] === undefined) { cur = j; return } } }
 function state() {

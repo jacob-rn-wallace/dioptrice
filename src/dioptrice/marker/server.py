@@ -32,6 +32,7 @@ class MarkerConfig:
     set_name: str
     title: str
     features: list[Any]
+    outlines: list[Any]
     project_root: Path
     out_dir: Path
 
@@ -100,6 +101,7 @@ def _render_html(config: MarkerConfig) -> bytes:
     raw = tpl_path.read_text(encoding="utf-8")
     rendered = (
         raw.replace("/*FEATURES*/[]", json.dumps(config.features))
+        .replace("/*OUTLINES*/[]", json.dumps(config.outlines))
         .replace("/*TITLE*/", config.title)
         .replace("/*SETNAME*/''", json.dumps(config.set_name))
     )
@@ -109,7 +111,7 @@ def _render_html(config: MarkerConfig) -> bytes:
 def _load_feature_set(
     feature_set: str | os.PathLike[str] | Mapping[str, Any],
     set_name: str | None,
-) -> tuple[str, str, list[Any]]:
+) -> tuple[str, str, list[Any], list[dict[str, Any]]]:
     if isinstance(feature_set, Mapping):
         data = dict(feature_set)
         name = set_name or str(data.get("name") or "features")
@@ -119,7 +121,32 @@ def _load_feature_set(
         name = set_name or path.stem
     title = str(data.get("title") or f"{name} marker")
     features = list(data.get("features") or [])
-    return name, title, features
+    outlines = _check_outlines(data.get("outlines"), features)
+    return name, title, features, outlines
+
+
+def _check_outlines(raw: Any, features: list[Any]) -> list[dict[str, Any]]:
+    """Validate the optional ``outlines`` key (default: none).
+
+    Each outline is ``{"name", "points": [feature ids], "closed": bool}``.
+    Unknown feature ids raise ``ValueError``. Outlines only affect the drawing
+    of the reference schematic; they never change what is saved.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("'outlines' must be a list")
+    ids = {str(f[0]) for f in features}
+    out: list[dict[str, Any]] = []
+    for k, o in enumerate(raw):
+        if not isinstance(o, Mapping):
+            raise ValueError(f"outline {k} must be an object")
+        pts = [str(i) for i in (o.get("points") or [])]
+        missing = [i for i in pts if i not in ids]
+        if missing:
+            raise ValueError(f"outline {o.get('name', k)!r} names unknown features: {missing}")
+        out.append({"name": str(o.get("name") or f"outline {k + 1}"), "points": pts, "closed": bool(o.get("closed", False))})
+    return out
 
 
 def create_marker_server(
@@ -132,7 +159,7 @@ def create_marker_server(
     port: int = 8768,
 ) -> tuple[ThreadingHTTPServer, MarkerConfig]:
     """Create a bound ``ThreadingHTTPServer`` without blocking."""
-    name, title, features = _load_feature_set(feature_set, set_name)
+    name, title, features, outlines = _load_feature_set(feature_set, set_name)
     root = Path(project_root).resolve()
     resolved_out = resolve_output_dir(root, name, out_dir)
     resolved_out.mkdir(parents=True, exist_ok=True)
@@ -140,6 +167,7 @@ def create_marker_server(
         set_name=name,
         title=title,
         features=features,
+        outlines=outlines,
         project_root=root,
         out_dir=resolved_out,
     )
