@@ -15,3 +15,5 @@ legacy/
 # reference papers stay out (see refs/README.md)
 refs/*.pdf
 .gemini/
+
+.DS_Store
