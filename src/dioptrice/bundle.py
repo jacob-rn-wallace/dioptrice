@@ -46,6 +46,10 @@ class BundleError(ValueError):
     """Raised when bundle inputs are empty, inconsistent, or unsolvable."""
 
 
+# Parameters per camera in the bundle vector: rvec(3), t(3), log f, pp offset(2).
+CAM_NP = 9
+
+
 @dataclass(frozen=True)
 class BundleOptions:
     """Configuration for staged point and model bundle adjustments."""
@@ -686,9 +690,9 @@ def solve_point_bundle(
             C = C0.copy()
             P = P0.copy()
             if nfc:
-                C[free_cams] = vec[: 9 * nfc].reshape(nfc, 9)
+                C[free_cams] = vec[: CAM_NP * nfc].reshape(nfc, CAM_NP)
             if free_pts and nP:
-                P = vec[9 * nfc :].reshape(nP, 3)
+                P = vec[CAM_NP * nfc :].reshape(nP, 3)
             return C, P
 
         def resid(vec: np.ndarray) -> np.ndarray:
@@ -704,24 +708,24 @@ def solve_point_bundle(
             pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, lock_ref_pose, opts)
             return np.concatenate([out.ravel(), np.asarray(pri, dtype=float)])
 
-        nx = 9 * nfc + (3 * nP if free_pts else 0)
+        nx = CAM_NP * nfc + (3 * nP if free_pts else 0)
         n_pri = sum(3 + (6 if (lock_ref_pose and rm) else 0) for rm in ref_mask)
         nr = 2 * nT + n_pri
         S = lil_matrix((nr, nx), dtype=int)
         for i in range(nT):
             ci = int(tc[i])
             if ci in fc_map:
-                col = 9 * fc_map[ci]
-                S[2 * i : 2 * i + 2, col : col + 9] = 1
+                col = CAM_NP * fc_map[ci]
+                S[2 * i : 2 * i + 2, col : col + CAM_NP] = 1
             if free_pts and tk[i] >= 0:
-                pcol = 9 * nfc + 3 * int(tk[i])
+                pcol = CAM_NP * nfc + 3 * int(tk[i])
                 S[2 * i : 2 * i + 2, pcol : pcol + 3] = 1
         row = 2 * nT
         for ci in range(nC):
             k = 3 + (6 if (lock_ref_pose and ref_mask[ci]) else 0)
             if ci in fc_map:
-                col = 9 * fc_map[ci]
-                S[row : row + k, col : col + 9] = 1
+                col = CAM_NP * fc_map[ci]
+                S[row : row + k, col : col + CAM_NP] = 1
             row += k
 
         x0 = np.concatenate(
@@ -754,7 +758,7 @@ def solve_point_bundle(
         final_sol, final_nr, final_nx = sol, nr, nx
 
     cov = _gn_covariance(final_sol, final_nr, final_nx)
-    cov_base = 9 * len(posed)  # Stage C has all posed cameras free
+    cov_base = CAM_NP * len(posed)  # Stage C has all posed cameras free
 
     cam_results: dict[str, CameraResult] = {}
     all_obs_err2: list[float] = []
@@ -1383,7 +1387,7 @@ def solve_model_bundle(
                 poses[ins] = (cv2.Rodrigues(pvec[:3])[0], pvec[3:6].copy())
             C = C0.copy()
             if nfc:
-                C[free_cams] = vec[nD + 6 * nI :].reshape(nfc, 9)
+                C[free_cams] = vec[nD + 6 * nI :].reshape(nfc, CAM_NP)
             return d, poses, C
 
         def resid(vec: np.ndarray) -> np.ndarray:
@@ -1470,7 +1474,7 @@ def solve_model_bundle(
             pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, False, opts)
             return np.asarray(out + pri, dtype=float)
 
-        nx = nD + 6 * nI + 9 * nfc
+        nx = nD + 6 * nI + CAM_NP * nfc
         if nx == 0:
             continue
         n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms)) + n_limb_rows
@@ -1480,8 +1484,8 @@ def solve_model_bundle(
         row = 0
         for ci, _, _ in ref_pt_terms:
             if ci in fc_map:
-                col = nD + 6 * nI + 9 * fc_map[ci]
-                S[row : row + 2, col : col + 9] = 1
+                col = nD + 6 * nI + CAM_NP * fc_map[ci]
+                S[row : row + 2, col : col + CAM_NP] = 1
             row += 2
         for ci, ins, _, _, _ in mod_pt_terms:
             if nD:
@@ -1490,8 +1494,8 @@ def solve_model_bundle(
                 icol = nD + 6 * inst_idx[ins]
                 S[row : row + 2, icol : icol + 6] = 1
             if ci in fc_map:
-                col = nD + 6 * nI + 9 * fc_map[ci]
-                S[row : row + 2, col : col + 9] = 1
+                col = nD + 6 * nI + CAM_NP * fc_map[ci]
+                S[row : row + 2, col : col + CAM_NP] = 1
             row += 2
         for ci, ins, _, _, _ in mod_edge_terms:
             if nD:
@@ -1500,8 +1504,8 @@ def solve_model_bundle(
                 icol = nD + 6 * inst_idx[ins]
                 S[row : row + 2, icol : icol + 6] = 1
             if ci in fc_map:
-                col = nD + 6 * nI + 9 * fc_map[ci]
-                S[row : row + 2, col : col + 9] = 1
+                col = nD + 6 * nI + CAM_NP * fc_map[ci]
+                S[row : row + 2, col : col + CAM_NP] = 1
             row += 2
         for ci, ins, _, lpts in mod_limb_terms:
             n_l = len(lpts)
@@ -1511,13 +1515,13 @@ def solve_model_bundle(
                 icol = nD + 6 * inst_idx[ins]
                 S[row : row + n_l, icol : icol + 6] = 1
             if ci in fc_map:
-                col = nD + 6 * nI + 9 * fc_map[ci]
-                S[row : row + n_l, col : col + 9] = 1
+                col = nD + 6 * nI + CAM_NP * fc_map[ci]
+                S[row : row + n_l, col : col + CAM_NP] = 1
             row += n_l
         for ci in range(nC):
             if ci in fc_map:
-                col = nD + 6 * nI + 9 * fc_map[ci]
-                S[row : row + 3, col : col + 9] = 1
+                col = nD + 6 * nI + CAM_NP * fc_map[ci]
+                S[row : row + 3, col : col + CAM_NP] = 1
             row += 3
 
         x0 = np.concatenate(
