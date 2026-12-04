@@ -221,6 +221,7 @@ def make_random_cameras(
     focal_range: tuple[float, float] = (700.0, 15000.0),
     image_size: tuple[int, int] = (2400, 1800),
     pp_frac: float = 0.08,
+    fill: float = 1.0,
 ) -> list[SyntheticCamera]:
     """Generate random cameras looking at target_points across [700, 15000] px focal lengths."""
     rng = np.random.default_rng(seed)
@@ -229,7 +230,7 @@ def make_random_cameras(
     radius = float(np.max(np.linalg.norm(pts - centroid, axis=1)))
     radius = max(radius, 100.0)
     w, h = image_size
-    half_min = 0.42 * min(w, h)
+    half_min = 0.42 * fill * min(w, h)  # fill > 1 frames the target larger (marks reach the image corners)
 
     cameras: list[SyntheticCamera] = []
     for i in range(n_cameras):

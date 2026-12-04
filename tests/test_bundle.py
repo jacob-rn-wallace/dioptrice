@@ -320,3 +320,111 @@ def test_multipanel_overseeding_guard_and_qualify_ids():
         options=bundle.BundleOptions(min_ref_points=7, min_ref_per_plane=3, qualify_ids=True),
     )
     assert all(k.startswith("obj:") for k in res_q.points)
+
+
+def _distort_marks(obs, cameras, k_by_cam):
+    """Return a copy of synthetic marks seen through per-camera radial distortion (k1, k2)."""
+    import copy
+
+    out = copy.deepcopy(obs)
+    for cam in cameras:
+        k1, k2 = k_by_cam[cam.name]
+        cv = np.array([0, 0, 0, 0, 0, 0, 0, cam.pp_offset[0], cam.pp_offset[1], k1, k2], dtype=float)
+        o = out[cam.name]
+        for p in o["points"].values():
+            if p.get("visible"):
+                q = bundle.distort_px(np.array([[p["x"], p["y"]]]), cv, cam.width, cam.height)[0]
+                p["x"], p["y"] = float(q[0]), float(q[1])
+        for e in o["edges"].values():
+            for p in e.get("points", []):
+                q = bundle.distort_px(np.array([[p["x"], p["y"]]]), cv, cam.width, cam.height)[0]
+                p["x"], p["y"] = float(q[0]), float(q[1])
+    return out
+
+
+def test_undistort_inverts_distort():
+    cv = np.array([0, 0, 0, 0, 0, 0, 0, 30.0, -20.0, 0.12, -0.05])
+    q = np.array([[100.0, 80.0], [1200.0, 900.0], [2300.0, 1700.0], [1230.0, 880.0]])
+    back = bundle.undistort_px(bundle.distort_px(q, cv, 2400, 1800), cv, 2400, 1800)
+    assert np.max(np.abs(back - q)) < 0.01, back - q
+    # zero terms and a 9-column vector leave pixels untouched
+    assert bundle.distort_px(q, cv[:9], 2400, 1800) is q
+
+
+def test_point_bundle_recovers_per_camera_k1_and_none_is_unchanged():
+    # A wide plate and scattered points, framed large so marks reach well off-centre (r up to ~0.6).
+    plate = synthetic.make_planar_reference_plate(nx=9, ny=7, pitch_x=100.0, pitch_y=90.0)
+    rng = np.random.default_rng(4)
+    free_pts = {f"OBJ:Q{i}": rng.uniform([-350, -250, -220], [350, 250, -20]) for i in range(30)}
+    cams = synthetic.make_random_cameras(
+        np.array(list(plate.values()) + list(free_pts.values())),
+        n_cameras=10, seed=72, focal_range=(1200.0, 3500.0), fill=1.9,
+    )
+    scene = type("S", (), {})()
+    scene.cameras = cams
+    scene.observations = synthetic.observe_scene(cams, {**plate, **free_pts}, noise_px=0.4, seed=73)
+    ref = _make_ref(plate)
+    k_true = {c.name: (float(rng.uniform(-0.08, 0.10)), 0.0) for c in scene.cameras}
+    obs = _distort_marks(scene.observations, scene.cameras, k_true)
+    mfs = [marks.load_mark_file(obs[c.name], photo_id=c.name, feature_set="all") for c in scene.cameras]
+
+    base = bundle.solve_point_bundle(mfs, reference=ref)
+    dflt = bundle.solve_point_bundle(mfs, reference=ref, options=bundle.BundleOptions(distortion="none"))
+    assert base.overall_rms_px2000 == dflt.overall_rms_px2000
+    assert all(cr.k1 == 0.0 and cr.k_sd is None for cr in base.cameras.values())
+
+    res = bundle.solve_point_bundle(mfs, reference=ref, options=bundle.BundleOptions(distortion="k1"))
+    assert res.overall_rms_px2000 < 0.6 * base.overall_rms_px2000, (res.overall_rms_px2000, base.overall_rms_px2000)
+    flagged = {w.split("'")[1] for w in res.warnings if "poorly determined" in w}
+    n_ok = 0
+    for pid, cr in res.cameras.items():
+        err = abs(cr.k1 - k_true[pid][0])
+        assert cr.k_sd is not None
+        if pid in flagged:
+            continue
+        # calibration rule: an unflagged coefficient is within 4 sd and 0.03
+        assert err < max(4.0 * cr.k_sd[0], 1e-9) and err < 0.03, (pid, cr.k1, k_true[pid][0], cr.k_sd)
+        n_ok += 1
+    assert n_ok >= 5, f"too few determined k1 terms ({n_ok}); flagged {sorted(flagged)}"
+
+
+def test_model_bundle_with_k1_edges_and_reference():
+    spec = model.load_model_spec({
+        "name": "tblock",
+        "dims": {"w": None, "d": None, "h": None, "cw": None, "ch": None},
+        "guess": {"w": 200.0, "d": 150.0, "h": 110.0, "cw": 70.0, "ch": 90.0},
+        "primitives": {
+            "base": {"type": "box", "size": ["w", "d", "h"]},
+            "top": {"type": "box", "size": ["cw", "cw", "ch"],
+                    "attach": {"to": "base", "parent_face": "f+z", "self_face": "f-z", "twist_deg": 0.0}},
+        },
+        "instances": ["OBJ"],
+        "features": [["base", "c---"], ["base", "c+--"], ["base", "c-+-"], ["base", "c++-"]],
+    })
+    truth = {"w": 240.0, "d": 165.0, "h": 130.0, "cw": 84.0, "ch": 96.0}
+    pose = (cv2.Rodrigues(np.array([0.12, -0.08, 0.25]))[0], np.array([15.0, -20.0, 260.0]))
+    plate = synthetic.make_planar_reference_plate(nx=7, ny=5, pitch_x=110.0, pitch_y=100.0)
+    ref = _make_ref(plate)
+    ed_3d = {model.feature_id("OBJ", pn, ek): seg for (pn, ek), seg in model.model_edges(spec, truth, pose=pose).items()}
+    cloud = np.vstack([np.array(list(plate.values())), np.array([seg[0] for seg in ed_3d.values()])])
+    cams = synthetic.make_random_cameras(cloud, n_cameras=8, seed=91, focal_range=(1200.0, 3500.0), fill=1.9)
+    obs = synthetic.observe_scene(cams, dict(plate), ed_3d, noise_px=0.5, seed=92)
+    rng = np.random.default_rng(6)
+    k_true = {c.name: (float(rng.uniform(-0.06, 0.08)), 0.0) for c in cams}
+    obs = _distort_marks(obs, cams, k_true)
+    mfs = [marks.load_mark_file(obs[c.name], photo_id=c.name, feature_set="all") for c in cams]
+
+    base = bundle.solve_model_bundle(spec, mfs, reference=ref)
+    res = bundle.solve_model_bundle(spec, mfs, reference=ref, options=bundle.BundleOptions(distortion="k1"))
+    # the object's edges sit near the image centre, so distortion shows in the off-centre reference points
+    assert res.point_rms_px2000 < 0.6 * base.point_rms_px2000, (res.point_rms_px2000, base.point_rms_px2000)
+    assert res.edge_rms_px2000 < 1.0, res.edge_rms_px2000
+    flagged = {w.split("'")[1] for w in res.warnings if "poorly determined" in w}
+    n_checked = 0
+    for pid, cr in res.cameras.items():
+        if pid in flagged:
+            continue
+        err = abs(cr.k1 - k_true[pid][0])
+        assert err < max(4.0 * cr.k_sd[0], 1e-9) and err < 0.03, (pid, cr.k1, k_true[pid][0], cr.k_sd)
+        n_checked += 1
+    assert n_checked >= 4, (n_checked, sorted(flagged))

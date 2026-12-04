@@ -107,3 +107,26 @@ def test_files_of_the_wrong_kind_are_refused_with_a_reason():
             assert "1996" in str(exc)
         else:
             raise AssertionError("expected FacadeFileError")
+
+
+def test_distortion_options_pass_through_and_k_is_written_back():
+    from dioptrice import studio_bridge as sb
+
+    project = {
+        "symbols": {}, "blocks": {}, "world_edges": {},
+        "cameras": [{"id": "c1", "width": 768, "height": 512, "intr": {"f": 700.0, "u0": 384.0, "v0": 256.0, "k1": 0.0, "k2": 0.0}, "ext": {}}],
+    }
+    real, facade_file.world_edges = facade_file.world_edges, lambda p: {}  # geometry is not what is tested here
+    try:
+        pl = facade_file.to_payload(project, distortion="k1", distortion_prior=0.2)
+        assert pl["distortion"] == "k1" and pl["distortion_prior"] == 0.2
+        assert facade_file.to_payload(project)["distortion"] == "none"
+    finally:
+        facade_file.world_edges = real
+    report = {"symbols": {}, "overall_rms_px2000": 1.0, "warnings": [], "notes": [],
+              "cameras": {"c1": {"ext": {}, "intr": {"f": 710.0, "u0": 380.0, "v0": 250.0, "k1": 0.03, "k2": 0.0}}}}
+    out = facade_file.apply_result(project, report)
+    assert out["cameras"][0]["intr"]["k1"] == 0.03 and out["cameras"][0]["intr"]["f"] == 710.0
+    # Studio normalises the radius by 768 px, the library by half the image diagonal
+    s = sb.studio_k_scale(768, 512)
+    assert abs(s - (0.5 * np.hypot(768, 512) / 768.0) ** 2) < 1e-12 and 0.2 < s < 0.4

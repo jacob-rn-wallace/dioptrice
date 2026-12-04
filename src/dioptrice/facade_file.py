@@ -106,7 +106,10 @@ def world_edges(project: Mapping[str, Any]) -> dict[str, list[list[list[float]]]
     return out
 
 
-def to_payload(project: Mapping[str, Any], *, seed_cameras: bool | str = "auto") -> dict[str, Any]:
+def to_payload(
+    project: Mapping[str, Any], *, seed_cameras: bool | str = "auto",
+    distortion: str = "none", distortion_prior: float = 0.1,
+) -> dict[str, Any]:
     """Build the ``studio_bridge`` payload from a project (sizes default to 768 x 512)."""
     cams = []
     for c in project["cameras"]:
@@ -117,12 +120,22 @@ def to_payload(project: Mapping[str, Any], *, seed_cameras: bool | str = "auto")
         "cameras": cams,
         "world_edges": world_edges(project),
         "seed_cameras": seed_cameras,
+        "distortion": distortion,
+        "distortion_prior": distortion_prior,
     }
 
 
-def solve_facade(project: Mapping[str, Any], *, seed_cameras: bool | str = "auto") -> dict[str, Any]:
-    """Solve a project with the Python solver; returns the ``studio_bridge`` report."""
-    return sb.solve_studio_project(to_payload(project, seed_cameras=seed_cameras))
+def solve_facade(
+    project: Mapping[str, Any], *, seed_cameras: bool | str = "auto",
+    distortion: str = "none", distortion_prior: float = 0.1,
+) -> dict[str, Any]:
+    """Solve a project with the Python solver; returns the ``studio_bridge`` report.
+
+    ``distortion`` is ``none`` (default; the cameras' k1/k2 are ignored), ``k1`` or ``k1k2``.
+    """
+    return sb.solve_studio_project(
+        to_payload(project, seed_cameras=seed_cameras, distortion=distortion, distortion_prior=distortion_prior)
+    )
 
 
 def apply_result(project: Mapping[str, Any], report: Mapping[str, Any]) -> dict[str, Any]:
@@ -140,7 +153,8 @@ def apply_result(project: Mapping[str, Any], report: Mapping[str, Any]) -> dict[
         c = report["cameras"].get(cam["id"])
         if c:
             cam["ext"] = dict(c["ext"])
-            cam["intr"] = {**cam["intr"], "f": c["intr"]["f"], "u0": c["intr"]["u0"], "v0": c["intr"]["v0"]}
+            solved = {k: c["intr"][k] for k in ("f", "u0", "v0", "k1", "k2") if k in c["intr"]}
+            cam["intr"] = {**cam["intr"], **solved}
     out["backendSolve"] = {
         "overall_rms_px2000": report["overall_rms_px2000"],
         "horizon_rms_px2000": report.get("horizon_rms_px2000"),

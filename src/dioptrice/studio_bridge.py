@@ -29,7 +29,10 @@ Honest limits (reported to the caller, never hidden):
   (outline) points, ``cameras[].limbs = [{blockId, points: [{x, y}, ...]}]``. Without
   horizon marks their dimensions are reported as not determined. Marks linked to the
   ground plane, or to the mesh edges of an old faceted dome, are dropped and counted.
-- Per-camera locks, radial distortion and a ``dome_h`` height are ignored.
+- Per-camera locks and a ``dome_h`` height are ignored. Radial distortion is solved only when the
+  payload sets ``distortion`` to ``"k1"`` or ``"k1k2"`` (optional ``distortion_prior``, default 0.1);
+  the Studio's ``k1``/``k2`` (radius normalised by 768 px) are converted to and from the library's
+  (half image diagonal) and returned in ``cameras[].intr`` with ``k_sd``.
 - A bay's extents assume ``x0 >= x1``, as the Studio's own mesh does.
 """
 
@@ -379,17 +382,43 @@ def prepare_problem(payload: Mapping[str, Any]) -> dict[str, Any]:
                 photo_id=cid, width=w_px, height=h_px, rvec=rvec, t=t, f_px=focal[cid], f_start_px=focal[cid],
                 pp_offset=(float(intr.get("u0", w_px / 2.0)) - w_px / 2.0, float(intr.get("v0", h_px / 2.0)) - h_px / 2.0),
                 rms_px2000=0.0, n_obs=len(edges), from_reference=False,
+                **(
+                    {
+                        "k1": float(intr.get("k1", 0.0)) * studio_k_scale(w_px, h_px),
+                        "k2": float(intr.get("k2", 0.0)) * studio_k_scale(w_px, h_px) ** 2,
+                    }
+                    if payload.get("distortion", "none") != "none" else {}
+                ),
             )
         if any(cam.get("locks", {}).values()):
             notes.append(f"Camera {cid!r}: per-camera locks are ignored by the backend.")
-        if intr.get("k1") or intr.get("k2"):
-            notes.append(f"Camera {cid!r}: radial distortion is ignored by the backend.")
+        if (intr.get("k1") or intr.get("k2")) and payload.get("distortion", "none") == "none":
+            notes.append(
+                f"Camera {cid!r}: its k1/k2 are ignored; choose a distortion mode to solve for radial terms."
+            )
     if not mfs:
         raise BridgeError("No marked edges are linked to model edges, so there is nothing to solve")
     return {
         "spec": spec, "k": k, "notes": notes, "mfs": mfs, "focal": focal, "seeds": seeds,
         "n_links": n_links, "n_limbs": n_limbs, "origin": origin, "mapping": mapping,
     }
+
+
+def _options(payload: Mapping[str, Any], **kw: Any) -> bundle.BundleOptions:
+    """Bundle options from the payload: ``distortion`` (none|k1|k1k2) and ``distortion_prior``."""
+    return bundle.BundleOptions(
+        distortion=str(payload.get("distortion", "none")),
+        distortion_prior=float(payload.get("distortion_prior", 0.1)),
+        **kw,
+    )
+
+
+def studio_k_scale(width: int, height: int) -> float:
+    """Factor ``s`` with ``k_library = k_studio * s`` for k1 (and ``s**2`` for k2).
+
+    The Studio normalises the radius by a fixed 768 px; the library by half the image diagonal.
+    """
+    return (0.5 * math.hypot(width, height) / 768.0) ** 2
 
 
 def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -405,7 +434,7 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
             fix_instance_poses=True,
             focal_guesses=focal,
             initial_cameras=seeds if use_seeds else None,
-            options=bundle.BundleOptions(),
+            options=_options(payload),
         )
 
     mode = payload.get("seed_cameras", "auto")
@@ -447,7 +476,7 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
             return bundle.solve_model_bundle(
                 spec, files, fix_instance_poses=True, focal_guesses=focal,
                 initial_dims=prev.dims, initial_cameras=prev.cameras,
-                options=bundle.BundleOptions(max_nfev=30),  # warm start: few iterations
+                options=_options(payload, max_nfev=30),  # warm start: few iterations
             )
 
         reverse = {model.feature_id(INSTANCE, b, ek): (b, j) for (b, j), ek in prob["mapping"].items()}
@@ -508,6 +537,13 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
             "rms_px2000": float(cr.rms_px2000),
             "n_links": n_links.get(cid, 0),
         }
+        if payload.get("distortion", "none") != "none":
+            s_k = studio_k_scale(cr.width, cr.height)
+            cams_out[cid]["intr"]["k1"] = cr.k1 / s_k
+            cams_out[cid]["intr"]["k2"] = cr.k2 / s_k**2
+            cams_out[cid]["k_sd"] = (
+                [cr.k_sd[0] / s_k, cr.k_sd[1] / s_k**2] if cr.k_sd is not None else None
+            )
         if res.limb_rms_px2000 is not None:
             cams_out[cid]["limb_rms_px2000"] = res.limb_rms_px2000
     not_posed = [str(c["id"]) for c in payload["cameras"] if str(c["id"]) not in cams_out]

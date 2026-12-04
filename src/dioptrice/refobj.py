@@ -13,7 +13,7 @@ Coordinate frames:
   origin top-left).
 
 Honest limits:
-- Lens distortion is not modelled yet.
+- Lens distortion is not modelled here (pose and conditioning use raw pixels); the bundle can solve per-camera radial terms.
 - A single planar reference viewed nearly face-on (or a small 3D block viewed
   from far away) constrains focal length poorly; ``CameraPoseEstimate.f_ambiguous``
   flags when multiple focal lengths fit nearly equally well.

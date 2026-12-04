@@ -73,6 +73,8 @@ class PhotoResidual:
     from_reference: bool
     is_outlier: bool
     reasons: list[str] = field(default_factory=list)
+    k1: float = 0.0
+    k2: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -248,6 +250,8 @@ def camera_residual_report(
                 from_reference=c.from_reference,
                 is_outlier=bool(reasons),
                 reasons=reasons,
+                k1=c.k1,
+                k2=c.k2,
             )
         )
     return rows
@@ -288,6 +292,10 @@ def observation_outliers(
                 cam.height,
                 cam.pp_offset,
             )
+            if cam.k1 or cam.k2:  # observed pixels carry the camera's radial terms
+                q = bundle.distort_px(
+                    q, np.array([0, 0, 0, 0, 0, 0, 0, *cam.pp_offset, cam.k1, cam.k2]), cam.width, cam.height
+                )
             if z[0] <= 0.0:
                 dx, dy = 1e3, 1e3
             else:
@@ -400,6 +408,8 @@ def format_report(
             f"- `{pr.photo_id}` ({src}): rms {pr.rms_px2000:.2f} px, "
             f"f {pr.f_start_px:.0f} -> {pr.f_px:.0f} px, "
             f"pp ({pr.pp_offset[0]:+.0f}, {pr.pp_offset[1]:+.0f}), "
+            + (f"k1 {pr.k1:+.4f}" + (f" k2 {pr.k2:+.4f}" if pr.k2 else "") + ", " if (pr.k1 or pr.k2) else "")
+            +
             f"{pr.n_obs} obs{tag}"
         )
 

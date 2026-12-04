@@ -298,7 +298,11 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         raw = json.loads(Path(args.dupes).read_text(encoding="utf-8"))
         skip = {c["photo"] for g in raw for c in g.get("copies", [])}
 
-    opts = bundle.BundleOptions(qualify_ids=args.qualify_ids)
+    opts = bundle.BundleOptions(
+        qualify_ids=args.qualify_ids,
+        distortion=args.distortion,
+        distortion_prior=args.distortion_prior,
+    )
     pt_res = bundle.solve_point_bundle(
         mfs, reference=ref, skip_photos=skip, options=opts
     )
@@ -329,6 +333,9 @@ def _cmd_solve(args: argparse.Namespace) -> int:
                 "f_px": cr.f_px,
                 "f_start_px": cr.f_start_px,
                 "pp_offset": list(cr.pp_offset),
+                "k1": cr.k1,
+                "k2": cr.k2,
+                "k_sd": list(cr.k_sd) if cr.k_sd is not None else None,
                 "rms_px2000": cr.rms_px2000,
                 "n_obs": cr.n_obs,
                 "from_reference": cr.from_reference,
@@ -422,7 +429,9 @@ def _cmd_facade(args: argparse.Namespace) -> int:
               f"studio-export.json to {args.out_dir} (working scale x{summary['working_scale']:g})")
         return 0
     start = {"auto": "auto", "scratch": False, "seeded": True}[args.start]
-    report = facade_file.solve_facade(project, seed_cameras=start)
+    report = facade_file.solve_facade(
+        project, seed_cameras=start, distortion=args.distortion, distortion_prior=args.distortion_prior
+    )
     print(f"Solved {report['n_links']} edge links and {report['n_horizons']} horizons; "
           f"rms {report['overall_rms_px2000']:.2f} px (2000 px scale)")
     for name, s in report["symbols"].items():
@@ -495,6 +504,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sol.add_argument("--keep-prefixes-if", action="append", default=[])
     p_sol.add_argument("--id-prefix-by-set", action="store_true")
     p_sol.add_argument("--qualify-ids", action="store_true")
+    p_sol.add_argument(
+        "--distortion", choices=sorted(bundle.DIST_MODES), default="none",
+        help="per-camera radial lens distortion: none (default, results unchanged), k1, or k1k2",
+    )
+    p_sol.add_argument(
+        "--distortion-prior", type=float, default=0.1, metavar="SIGMA",
+        help="sigma of the zero-centred prior on each k (default 0.1; normalised radius, half image diagonal = 1)",
+    )
     p_sol.add_argument("--out", default=None)
     p_sol.set_defaults(func=_cmd_solve)
 
@@ -528,6 +545,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--start", choices=("auto", "scratch", "seeded"), default="auto",
         help="camera start: both and keep the better fit (default), from scratch, or from the stored poses",
     )
+    p_fs.add_argument("--distortion", choices=sorted(bundle.DIST_MODES), default="none",
+                      help="solve per-camera radial distortion (k1 or k1k2); default none ignores the cameras' k1/k2")
+    p_fs.add_argument("--distortion-prior", type=float, default=0.1, metavar="SIGMA",
+                      help="sigma of the zero-centred prior on each k (default 0.1)")
     p_fs.set_defaults(func=_cmd_facade)
     p_fe = fsub.add_parser("export", help="Write model.json and mark files for the library's own tools")
     p_fe.add_argument("file")

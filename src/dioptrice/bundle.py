@@ -18,7 +18,13 @@ Coordinate conventions:
   of different resolutions contribute consistently.
 
 Honest limits:
-- Lens distortion is not modelled yet.
+- Lens distortion is optional (``BundleOptions.distortion``: ``none`` by default, ``k1``, ``k1k2``): per-camera
+  radial terms, free only in the final stage, with a zero-centred prior (``distortion_prior``). Observed pixel
+  = ``c + (q - c)(1 + k1 r^2 + k2 r^4)`` with ``q`` the ideal pixel and ``r`` the distance from the principal
+  point over half the image diagonal. Point residuals distort the prediction; edge and horizon marks are
+  undistorted instead. An edge mark is its two end points, so a straight edge does not reveal curvature
+  between them: distortion is constrained by where edges sit, not by how they bend. Ray angles and
+  triangulation start values use the raw pixels. Tangential, fisheye and checkerboard calibration are out of scope.
 - Gauss-Newton covariance captures statistical uncertainty only; narrow ray
   intersection angles (``max_ray_angle_deg``) and confounded model parameters
   are flagged separately.
@@ -49,6 +55,11 @@ class BundleError(ValueError):
 # Parameters per camera in the bundle vector: rvec(3), t(3), log f, pp offset(2).
 CAM_NP = 9
 
+# Radial distortion (optional, per camera): columns 9 (k1) and 10 (k2) of a camera vector.
+# Forward model, as in the Studio: with q the ideal pinhole pixel, c the principal point and
+# r = |q - c| / (half image diagonal), the observed pixel is  c + (q - c) (1 + k1 r^2 + k2 r^4).
+DIST_MODES = {"none": 0, "k1": 1, "k1k2": 2}
+
 
 @dataclass(frozen=True)
 class BundleOptions:
@@ -74,6 +85,8 @@ class BundleOptions:
     f_scale: float = 3.0
     max_nfev: int = 80
     edge_length_ref_px: float = 100.0
+    distortion: str = "none"  # "none" | "k1" | "k1k2": per-camera radial terms, solved in the final stage
+    distortion_prior: float = 0.1  # sigma of the zero-centred prior on each k (normalised radius)
 
 
 @dataclass
@@ -95,6 +108,9 @@ class CameraResult:
     rms_px2000: float
     n_obs: int
     from_reference: bool
+    k1: float = 0.0
+    k2: float = 0.0
+    k_sd: tuple[float, float] | None = None  # statistical sd of (k1, k2) when solved
 
     @property
     def R(self) -> np.ndarray:
@@ -218,6 +234,70 @@ def _project_cam_vec(
         height,
         (float(cam_vec[7]), float(cam_vec[8])),
     )
+
+
+def _n_dist(opts: BundleOptions) -> int:
+    if opts.distortion not in DIST_MODES:
+        raise BundleError(f"distortion must be one of {sorted(DIST_MODES)}, not {opts.distortion!r}")
+    return DIST_MODES[opts.distortion]
+
+
+def _dist_params(cam_vec: np.ndarray) -> tuple[float, float]:
+    n = len(cam_vec)
+    return (float(cam_vec[9]) if n > 9 else 0.0, float(cam_vec[10]) if n > 10 else 0.0)
+
+
+def distort_px(q: np.ndarray, cam_vec: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Apply the camera's radial terms to ideal pinhole pixels ``q`` (N, 2): the observed pixels."""
+    k1, k2 = _dist_params(cam_vec)
+    if k1 == 0.0 and k2 == 0.0:
+        return q
+    c = np.array([width / 2.0 + float(cam_vec[7]), height / 2.0 + float(cam_vec[8])])
+    d = q - c
+    r2 = np.sum(d * d, axis=1) / (0.25 * (width * width + height * height))
+    return c + d * (1.0 + k1 * r2 + k2 * r2 * r2)[:, None]
+
+
+def undistort_px(p: np.ndarray, cam_vec: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Invert :func:`distort_px` (fixed-point iteration; exact to well under 0.01 px for |k| <~ 0.3)."""
+    k1, k2 = _dist_params(cam_vec)
+    p = np.asarray(p, dtype=float).reshape(-1, 2)
+    if k1 == 0.0 and k2 == 0.0:
+        return p
+    c = np.array([width / 2.0 + float(cam_vec[7]), height / 2.0 + float(cam_vec[8])])
+    hd2 = 0.25 * (width * width + height * height)
+    d0 = p - c
+    d = d0.copy()
+    for _ in range(12):
+        r2 = np.sum(d * d, axis=1) / hd2
+        d = d0 / (1.0 + k1 * r2 + k2 * r2 * r2)[:, None]
+    return c + d
+
+
+def _k_report(
+    C: np.ndarray, cov: np.ndarray | None, base: int, npc: int, ndist: int, pids: Sequence[str], sigma: float
+) -> tuple[dict[str, tuple[float, float] | None], list[str]]:
+    """Per-camera sd of the solved k terms (Gauss-Newton, statistical only) and weak-term warnings.
+
+    ``base`` is the column of camera 0 in ``cov``; a camera's k terms sit at ``9 + j`` in its block.
+    A term is called poorly determined when its sd is at least half the prior sigma, i.e. the
+    photographs barely tell it apart from the zero prior.
+    """
+    sds: dict[str, tuple[float, float] | None] = {}
+    warns: list[str] = []
+    for ci, pid in enumerate(pids):
+        if cov is None or cov.shape[0] < base + npc * (ci + 1):
+            sds[pid] = None
+            continue
+        sd = [math.sqrt(max(float(cov[base + npc * ci + 9 + j, base + npc * ci + 9 + j]), 0.0)) for j in range(ndist)]
+        sds[pid] = (sd[0], sd[1] if ndist > 1 else 0.0)
+        for j, v in enumerate(sd):
+            if v >= 0.5 * sigma:
+                warns.append(
+                    f"Photograph {pid!r}: k{j + 1} = {C[ci, 9 + j]:+.4f} is poorly determined "
+                    f"(sd {v:.3f}, prior sigma {sigma:g}); do not read it as a calibration."
+                )
+    return sds, warns
 
 
 def _ray_direction(cam_vec: np.ndarray, x: float, y: float, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
@@ -529,7 +609,7 @@ def _camera_priors(
 
 
 def _camera_bounds(
-    sizes: Sequence[tuple[int, int]], options: BundleOptions
+    sizes: Sequence[tuple[int, int]], options: BundleOptions, ndist: int = 0
 ) -> tuple[list[float], list[float]]:
     lo: list[float] = []
     hi: list[float] = []
@@ -542,6 +622,7 @@ def _camera_bounds(
                 -options.pp_max_factor * w,
                 -options.pp_max_factor * h,
             ]
+            + [-1.0] * ndist
         )
         hi.extend(
             [np.inf] * 6
@@ -550,6 +631,7 @@ def _camera_bounds(
                 options.pp_max_factor * w,
                 options.pp_max_factor * h,
             ]
+            + [1.0] * ndist
         )
     return lo, hi
 
@@ -572,6 +654,8 @@ def solve_point_bundle(
 ) -> PointBundleResult:
     """Solve staged point-based bundle adjustment over cameras and unknown 3D points."""
     opts = options or BundleOptions()
+    ndist = _n_dist(opts)
+    npc = CAM_NP + ndist
     skip = set(skip_photos)
     sizes, pts_obs, _, by_photo = _group_mark_files(
         mark_files, skip, qualify_ids=opts.qualify_ids
@@ -664,7 +748,8 @@ def solve_point_bundle(
     ref_mask = [pid in ref_posed for pid in posed]
     f_arr = np.asarray([f_starts[pid] for pid in posed], dtype=float)
 
-    C0 = np.asarray([cam_vecs[pid] for pid in posed], dtype=float)
+    C0 = np.asarray([cam_vecs[pid][:CAM_NP] for pid in posed], dtype=float)
+    C0 = np.hstack([C0, np.zeros((len(posed), ndist))])  # k terms start at zero
     C_init = C0.copy()
     P0 = np.asarray([tri_pts[fid][0] for fid in use_pts], dtype=float) if nP else np.zeros((0, 3))
 
@@ -685,14 +770,16 @@ def solve_point_bundle(
             continue
         fc_map = {int(c): i for i, c in enumerate(free_cams)}
         nfc = len(free_cams)
+        cp = npc if label.startswith("C") else CAM_NP  # distortion is free only in the last stage
+        kd = cp - CAM_NP
 
         def unpack(vec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             C = C0.copy()
             P = P0.copy()
             if nfc:
-                C[free_cams] = vec[: CAM_NP * nfc].reshape(nfc, CAM_NP)
+                C[free_cams, :cp] = vec[: cp * nfc].reshape(nfc, cp)
             if free_pts and nP:
-                P = vec[CAM_NP * nfc :].reshape(nP, 3)
+                P = vec[cp * nfc :].reshape(nP, 3)
             return C, P
 
         def resid(vec: np.ndarray) -> np.ndarray:
@@ -704,37 +791,45 @@ def solve_point_bundle(
                 if not np.any(m):
                     continue
                 q, z = _project_cam_vec(C[ci], X[m], w, h)
+                q = distort_px(q, C[ci], w, h) if kd else q
                 out[m] = np.where(z[:, None] > 1.0, q - txy[m], 1e3) * sc2000[ci]
             pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, lock_ref_pose, opts)
+            if kd:
+                pri.extend((C[:, CAM_NP:cp] / opts.distortion_prior * opts.prior_weight).ravel().tolist())
             return np.concatenate([out.ravel(), np.asarray(pri, dtype=float)])
 
-        nx = CAM_NP * nfc + (3 * nP if free_pts else 0)
-        n_pri = sum(3 + (6 if (lock_ref_pose and rm) else 0) for rm in ref_mask)
+        nx = cp * nfc + (3 * nP if free_pts else 0)
+        n_pri = sum(3 + (6 if (lock_ref_pose and rm) else 0) for rm in ref_mask) + kd * nC
         nr = 2 * nT + n_pri
         S = lil_matrix((nr, nx), dtype=int)
         for i in range(nT):
             ci = int(tc[i])
             if ci in fc_map:
-                col = CAM_NP * fc_map[ci]
-                S[2 * i : 2 * i + 2, col : col + CAM_NP] = 1
+                col = cp * fc_map[ci]
+                S[2 * i : 2 * i + 2, col : col + cp] = 1
             if free_pts and tk[i] >= 0:
-                pcol = CAM_NP * nfc + 3 * int(tk[i])
+                pcol = cp * nfc + 3 * int(tk[i])
                 S[2 * i : 2 * i + 2, pcol : pcol + 3] = 1
         row = 2 * nT
         for ci in range(nC):
             k = 3 + (6 if (lock_ref_pose and ref_mask[ci]) else 0)
             if ci in fc_map:
-                col = CAM_NP * fc_map[ci]
-                S[row : row + k, col : col + CAM_NP] = 1
+                col = cp * fc_map[ci]
+                S[row : row + k, col : col + cp] = 1
             row += k
+        for ci in range(nC):  # k priors, camera by camera (k1[, k2])
+            if kd and ci in fc_map:
+                col = cp * fc_map[ci]
+                S[row : row + kd, col : col + cp] = 1
+            row += kd if kd else 0
 
         x0 = np.concatenate(
             [
-                C0[free_cams].ravel() if nfc else np.zeros(0),
+                C0[free_cams, :cp].ravel() if nfc else np.zeros(0),
                 P0.ravel() if (free_pts and nP) else np.zeros(0),
             ]
         )
-        lo_c, hi_c = _camera_bounds([posed_sizes[c] for c in free_cams], opts)
+        lo_c, hi_c = _camera_bounds([posed_sizes[c] for c in free_cams], opts, kd)
         lo = np.asarray(lo_c + ([-np.inf] * (3 * nP) if (free_pts and nP) else []), dtype=float)
         hi = np.asarray(hi_c + ([np.inf] * (3 * nP) if (free_pts and nP) else []), dtype=float)
 
@@ -758,7 +853,10 @@ def solve_point_bundle(
         final_sol, final_nr, final_nx = sol, nr, nx
 
     cov = _gn_covariance(final_sol, final_nr, final_nx)
-    cov_base = CAM_NP * len(posed)  # Stage C has all posed cameras free
+    cov_base = npc * len(posed)  # Stage C has all posed cameras free
+    k_sds, k_warns = (
+        _k_report(C0, cov, 0, npc, ndist, posed, opts.distortion_prior) if ndist else ({}, [])
+    )
 
     cam_results: dict[str, CameraResult] = {}
     all_obs_err2: list[float] = []
@@ -767,6 +865,7 @@ def solve_point_bundle(
         m = tc == ci
         X_sub = np.where((tk[m] >= 0)[:, None], P0[np.maximum(tk[m], 0)], tX[m]) if nP else tX[m]
         q, _ = _project_cam_vec(C0[ci], X_sub, w, h)
+        q = distort_px(q, C0[ci], w, h) if ndist else q
         errs = np.hypot(*(q - txy[m]).T) * sc2000[ci]
         all_obs_err2.extend((errs**2).tolist())
         cam_results[pid] = CameraResult(
@@ -781,9 +880,12 @@ def solve_point_bundle(
             rms_px2000=float(math.sqrt(float(np.mean(errs**2)))),
             n_obs=int(np.sum(m)),
             from_reference=(pid in ref_posed),
+            k1=float(C0[ci, 9]) if ndist else 0.0,
+            k2=float(C0[ci, 10]) if ndist > 1 else 0.0,
+            k_sd=k_sds.get(pid),
         )
 
-    bundle_warnings: list[str] = []
+    bundle_warnings: list[str] = list(k_warns)
     point_results: dict[str, PointEstimate] = {}
     cov_offsets: dict[str, int] = {}
     for i, fid in enumerate(use_pts):
@@ -1215,6 +1317,8 @@ def solve_model_bundle(
 ) -> ModelBundleResult:
     """Jointly solve model dimensions, instance placements, and cameras over points and edges."""
     opts = options or BundleOptions()
+    ndist = _n_dist(opts)
+    npc = CAM_NP + ndist
     skip = set(skip_photos)
     sizes, pts_obs, edge_obs, by_photo = _group_mark_files(
         mark_files, skip, qualify_ids=opts.qualify_ids
@@ -1346,7 +1450,14 @@ def solve_model_bundle(
         raise BundleError("No model point, edge or horizon observations matched spec")
     n_limb_rows = sum(len(t[3]) for t in mod_limb_terms)
 
-    C0 = np.asarray([cam_vecs[pid] for pid in posed], dtype=float)
+    C0 = np.asarray([cam_vecs[pid][:CAM_NP] for pid in posed], dtype=float)
+    C0 = np.hstack([C0, np.zeros((len(posed), ndist))])  # k terms start at zero ...
+    for i, pid in enumerate(posed):  # ... unless a warm start brings them
+        est = (initial_cameras or {}).get(pid)
+        if ndist and est is not None:
+            C0[i, 9] = float(getattr(est, "k1", 0.0))
+            if ndist > 1:
+                C0[i, 10] = float(getattr(est, "k2", 0.0))
     C_init = C0.copy()
     D0 = np.asarray([math.log(dims_start[s]) for s in free_syms], dtype=float)
     I0 = np.asarray(
@@ -1373,6 +1484,8 @@ def solve_model_bundle(
         free_cams = np.where(free_cam_mask)[0]
         fc_map = {int(c): i for i, c in enumerate(free_cams)}
         nfc = len(free_cams)
+        cp = npc if label.startswith("B") else CAM_NP  # distortion is free only with all cameras
+        kd = cp - CAM_NP
 
         def unpack(
             vec: np.ndarray,
@@ -1387,7 +1500,7 @@ def solve_model_bundle(
                 poses[ins] = (cv2.Rodrigues(pvec[:3])[0], pvec[3:6].copy())
             C = C0.copy()
             if nfc:
-                C[free_cams] = vec[nD + 6 * nI :].reshape(nfc, CAM_NP)
+                C[free_cams, :cp] = vec[nD + 6 * nI :].reshape(nfc, cp)
             return d, poses, C
 
         def resid(vec: np.ndarray) -> np.ndarray:
@@ -1403,6 +1516,26 @@ def solve_model_bundle(
             cx_cams = [posed_sizes[ci][0] / 2.0 + float(C[ci, 7]) for ci in range(nC)]
             cy_cams = [posed_sizes[ci][1] / 2.0 + float(C[ci, 8]) for ci in range(nC)]
 
+            def fwd(ci: int, u: float, v: float) -> tuple[float, float]:
+                if not kd:
+                    return u, v
+                w_, h_ = posed_sizes[ci]
+                q = distort_px(np.array([[u, v]]), C[ci], w_, h_)[0]
+                return float(q[0]), float(q[1])
+
+            def und_seg(ci: int, seg: Any) -> Any:
+                if not kd:
+                    return seg
+                w_, h_ = posed_sizes[ci]
+                a = undistort_px(np.asarray(seg, dtype=float).reshape(2, 2), C[ci], w_, h_)
+                return (a[0], a[1])
+
+            def und_pts(ci: int, pts: Any) -> Any:
+                if not kd:
+                    return pts
+                w_, h_ = posed_sizes[ci]
+                return undistort_px(np.asarray(pts, dtype=float).reshape(-1, 2), C[ci], w_, h_)
+
             out: list[float] = []
             # Reference point residuals
             for ci, X_ref, xy_obs in ref_pt_terms:
@@ -1412,6 +1545,7 @@ def solve_model_bundle(
                 else:
                     u = f_cams[ci] * Xc[0] / Xc[2] + cx_cams[ci]
                     v = f_cams[ci] * Xc[1] / Xc[2] + cy_cams[ci]
+                    u, v = fwd(ci, u, v)
                     out.extend([(u - float(xy_obs[0])) * sc2000[ci], (v - float(xy_obs[1])) * sc2000[ci]])
             # Model point residuals
             for ci, ins, pn, ft, xy_obs in mod_pt_terms:
@@ -1423,6 +1557,7 @@ def solve_model_bundle(
                 else:
                     u = f_cams[ci] * Xc[0] / Xc[2] + cx_cams[ci]
                     v = f_cams[ci] * Xc[1] / Xc[2] + cy_cams[ci]
+                    u, v = fwd(ci, u, v)
                     out.extend([(u - float(xy_obs[0])) * sc2000[ci], (v - float(xy_obs[1])) * sc2000[ci]])
             # Facade edge residuals
             for ci, ins, pn, ek, seg in mod_edge_terms:
@@ -1438,7 +1573,7 @@ def solve_model_bundle(
                     f_cams[ci],
                     cx_cams[ci],
                     cy_cams[ci],
-                    seg,
+                    und_seg(ci, seg),
                     length_ref_px=opts.edge_length_ref_px,
                 )
                 out.extend([r1 * sc2000[ci], r2 * sc2000[ci]])
@@ -1454,7 +1589,8 @@ def solve_model_bundle(
                         out.extend(
                             (
                                 round_limb_residuals(
-                                    R_cams[ci], t_cams[ci], f_cams[ci], cx_cams[ci], cy_cams[ci], lw, lpts
+                                    R_cams[ci], t_cams[ci], f_cams[ci], cx_cams[ci], cy_cams[ci], lw,
+                                    und_pts(ci, lpts),
                                 )
                                 * sc2000[ci]
                             ).tolist()
@@ -1462,7 +1598,7 @@ def solve_model_bundle(
                         continue
                     c_loc, rad, _ = limbs_local[(pn, model.LIMB_FEATURE)]
                     c_w = R_i @ c_loc + t_i
-                    for xy in lpts:
+                    for xy in und_pts(ci, lpts):
                         out.append(
                             dome_limb_residual(
                                 R_cams[ci], t_cams[ci], f_cams[ci], cx_cams[ci], cy_cams[ci],
@@ -1472,20 +1608,22 @@ def solve_model_bundle(
                         )
 
             pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, False, opts)
+            if kd:
+                pri.extend((C[:, CAM_NP:cp] / opts.distortion_prior * opts.prior_weight).ravel().tolist())
             return np.asarray(out + pri, dtype=float)
 
-        nx = nD + 6 * nI + CAM_NP * nfc
+        nx = nD + 6 * nI + cp * nfc
         if nx == 0:
             continue
         n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms)) + n_limb_rows
-        nr = n_obs_rows + 3 * nC
+        nr = n_obs_rows + (3 + kd) * nC
         S = lil_matrix((nr, nx), dtype=int)
 
         row = 0
         for ci, _, _ in ref_pt_terms:
             if ci in fc_map:
-                col = nD + 6 * nI + CAM_NP * fc_map[ci]
-                S[row : row + 2, col : col + CAM_NP] = 1
+                col = nD + 6 * nI + cp * fc_map[ci]
+                S[row : row + 2, col : col + cp] = 1
             row += 2
         for ci, ins, _, _, _ in mod_pt_terms:
             if nD:
@@ -1494,8 +1632,8 @@ def solve_model_bundle(
                 icol = nD + 6 * inst_idx[ins]
                 S[row : row + 2, icol : icol + 6] = 1
             if ci in fc_map:
-                col = nD + 6 * nI + CAM_NP * fc_map[ci]
-                S[row : row + 2, col : col + CAM_NP] = 1
+                col = nD + 6 * nI + cp * fc_map[ci]
+                S[row : row + 2, col : col + cp] = 1
             row += 2
         for ci, ins, _, _, _ in mod_edge_terms:
             if nD:
@@ -1504,8 +1642,8 @@ def solve_model_bundle(
                 icol = nD + 6 * inst_idx[ins]
                 S[row : row + 2, icol : icol + 6] = 1
             if ci in fc_map:
-                col = nD + 6 * nI + CAM_NP * fc_map[ci]
-                S[row : row + 2, col : col + CAM_NP] = 1
+                col = nD + 6 * nI + cp * fc_map[ci]
+                S[row : row + 2, col : col + cp] = 1
             row += 2
         for ci, ins, _, lpts in mod_limb_terms:
             n_l = len(lpts)
@@ -1515,19 +1653,24 @@ def solve_model_bundle(
                 icol = nD + 6 * inst_idx[ins]
                 S[row : row + n_l, icol : icol + 6] = 1
             if ci in fc_map:
-                col = nD + 6 * nI + CAM_NP * fc_map[ci]
-                S[row : row + n_l, col : col + CAM_NP] = 1
+                col = nD + 6 * nI + cp * fc_map[ci]
+                S[row : row + n_l, col : col + cp] = 1
             row += n_l
         for ci in range(nC):
             if ci in fc_map:
-                col = nD + 6 * nI + CAM_NP * fc_map[ci]
-                S[row : row + 3, col : col + CAM_NP] = 1
+                col = nD + 6 * nI + cp * fc_map[ci]
+                S[row : row + 3, col : col + cp] = 1
             row += 3
+        for ci in range(nC):  # k priors, camera by camera (k1[, k2])
+            if kd and ci in fc_map:
+                col = nD + 6 * nI + cp * fc_map[ci]
+                S[row : row + kd, col : col + cp] = 1
+            row += kd
 
         x0 = np.concatenate(
-            [D0, I0.ravel() if nI else np.zeros(0), C0[free_cams].ravel() if nfc else np.zeros(0)]
+            [D0, I0.ravel() if nI else np.zeros(0), C0[free_cams, :cp].ravel() if nfc else np.zeros(0)]
         )
-        lo_c, hi_c = _camera_bounds([posed_sizes[c] for c in free_cams], opts)
+        lo_c, hi_c = _camera_bounds([posed_sizes[c] for c in free_cams], opts, kd)
         lo = np.asarray(
             [math.log(1e-3)] * nD + [-np.inf] * (6 * nI) + lo_c, dtype=float
         )
@@ -1601,6 +1744,7 @@ def solve_model_bundle(
     for ci, X_ref, xy_obs in ref_pt_terms:
         w, h = posed_sizes[ci]
         q, _ = _project_cam_vec(C0[ci], X_ref.reshape(1, 3), w, h)
+        q = distort_px(q, C0[ci], w, h) if ndist else q
         d2 = float(np.sum(((q[0] - xy_obs) * sc2000[ci]) ** 2))
         pt_err2.append(d2)
         per_cam_err2[ci].append(d2)
@@ -1609,6 +1753,7 @@ def solve_model_bundle(
         R_i, t_i = final_poses[ins]
         X_w = R_i @ pts_final[(pn, ft)] + t_i
         q, _ = _project_cam_vec(C0[ci], X_w.reshape(1, 3), w, h)
+        q = distort_px(q, C0[ci], w, h) if ndist else q
         d2 = float(np.sum(((q[0] - xy_obs) * sc2000[ci]) ** 2))
         pt_err2.append(d2)
         per_cam_err2[ci].append(d2)
@@ -1618,6 +1763,9 @@ def solve_model_bundle(
         p0_m, p1_m = ed_final[(pn, ek)]
         p0_w = R_i @ p0_m + t_i
         p1_w = R_i @ p1_m + t_i
+        if ndist:
+            ud = undistort_px(np.asarray(seg, dtype=float).reshape(2, 2), C0[ci], w, h)
+            seg = (ud[0], ud[1])
         r1, r2 = facade_edge_residuals(
             p0_w, p1_w - p0_w, C0[ci], seg, w, h, length_ref_px=opts.edge_length_ref_px
         )
@@ -1632,6 +1780,8 @@ def solve_model_bundle(
         round_final = model.model_round_limbs(spec, final_dims)
         for ci, ins, pn, lpts in mod_limb_terms:
             R_i, t_i = final_poses[ins]
+            if ndist:
+                lpts = undistort_px(np.asarray(lpts, dtype=float).reshape(-1, 2), C0[ci], *posed_sizes[ci])
             if pn in round_pns:
                 lm = round_final[(pn, model.LIMB_FEATURE)]
                 lw = dict(lm, centre=R_i @ lm["centre"] + t_i, up=R_i @ lm["up"])
@@ -1665,6 +1815,14 @@ def solve_model_bundle(
             )
     warnings.extend(limb_warnings)
 
+    k_sds: dict[str, tuple[float, float] | None] = {}
+    if ndist and final_sol is not None:
+        cov_k = _gn_covariance(final_sol, len(final_sol.fun), len(final_sol.x))
+        k_sds, k_warns = _k_report(
+            C0, cov_k, nD + 6 * nI, npc, ndist, posed, opts.distortion_prior
+        )
+        warnings.extend(k_warns)
+
     cam_results: dict[str, CameraResult] = {}
     for ci, pid in enumerate(posed):
         w, h = sizes[pid]
@@ -1681,6 +1839,9 @@ def solve_model_bundle(
             rms_px2000=float(math.sqrt(float(np.mean(errs)))) if errs else 0.0,
             n_obs=len(errs),
             from_reference=(pid in ref_posed),
+            k1=float(C0[ci, 9]) if ndist else 0.0,
+            k2=float(C0[ci, 10]) if ndist > 1 else 0.0,
+            k_sd=k_sds.get(pid),
         )
 
     return ModelBundleResult(
