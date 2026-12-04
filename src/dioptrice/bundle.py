@@ -91,6 +91,7 @@ class BundleOptions:
     distortion: str = "none"  # "none" | "k1" | "k1k2": per-camera radial terms, solved in the final stage
     distortion_prior: float = 0.1  # sigma of the zero-centred prior on each k (normalised radius)
     distortion_min_marks: int = 15  # a camera with fewer marks still fits k, but it is reported as not reliable
+    distortion_straightness: bool = True  # edges of 3+ clicks add straightness residuals when distortion is on
     distortion_share: str = "none"  # "camera": photographs with the same mark-file `camera` metadata share one k
 
 
@@ -1496,7 +1497,10 @@ def solve_model_bundle(
     ref_pt_terms: list[tuple[int, np.ndarray, np.ndarray]] = []
     mod_pt_terms: list[tuple[int, str, str, str, np.ndarray]] = []
     mod_edge_terms: list[tuple[int, str, str, str, tuple[np.ndarray, np.ndarray]]] = []
-    poly_obs = _collect_edge_polys(mark_files, skip, qualify_ids=opts.qualify_ids) if ndist else {}
+    poly_obs = (
+        _collect_edge_polys(mark_files, skip, qualify_ids=opts.qualify_ids)
+        if (ndist and opts.distortion_straightness) else {}
+    )
     mod_poly: dict[int, np.ndarray] = {}  # edge-term index -> all clicked points (3 or more)
     mod_limb_terms: list[tuple[int, str, str, np.ndarray]] = []
     limb_warnings: list[str] = []
