@@ -283,9 +283,25 @@ def _serialize_model_geometry(
                     "instance": ins,
                     "primitive": pn,
                     "label": model.feature_label(spec, ins, pn, model.LIMB_FEATURE),
+                    "kind": "dome",
                     "centre": [round(float(v), 3) for v in c_w],
                     "radius": round(float(r_w), 3),
                     "up": [round(float(v), 6) for v in up_w],
+                }
+            )
+        for (pn, _), lm in sorted(model.model_round_limbs(spec, dims, pose=inst_poses[ins]).items()):
+            limbs_out.append(
+                {
+                    "id": model.feature_id(ins, pn, model.LIMB_FEATURE),
+                    "instance": ins,
+                    "primitive": pn,
+                    "label": model.feature_label(spec, ins, pn, model.LIMB_FEATURE),
+                    "kind": "round",
+                    "centre": [round(float(v), 3) for v in lm["centre"]],
+                    "up": [round(float(v), 6) for v in lm["up"]],
+                    "height": round(float(lm["height"]), 3),
+                    "r0": round(float(lm["r0"]), 3),
+                    "r1": round(float(lm["r1"]), 3),
                 }
             )
         pt_map = model.model_points(spec, dims, pose=inst_poses[ins])
@@ -348,6 +364,13 @@ def _serialize_model_geometry(
         "points": points_out,
         "limbs": limbs_out,
     }
+
+
+def _limb_prims(spec: ModelSpec, dims: Mapping[str, float]) -> list[tuple[str, str]]:
+    """``(primitive, group word)`` of every outline-observed primitive: domes, then round solids."""
+    return [(pn, "horizon") for (pn, _) in model.model_limbs(spec, dims)] + [
+        (pn, "outline") for (pn, _) in model.model_round_limbs(spec, dims)
+    ]
 
 
 def _place_to_dict(place: model.PlaceRelation | None) -> dict[str, Any] | None:
@@ -482,13 +505,13 @@ class _WorkbenchState:
                             ]
                         )
             for ins in self.config.spec.instances:
-                for (pn, _) in model.model_limbs(self.config.spec, self.config.spec.initial_dims()):
+                for pn, word in _limb_prims(self.config.spec, self.config.spec.initial_dims()):
                     lid = model.feature_id(ins, pn, model.LIMB_FEATURE)
                     if lid not in seen_ids:
                         entries.append(
                             [
                                 lid,
-                                f"{ins}:{pn} horizon",
+                                f"{ins}:{pn} {word}",
                                 model.feature_label(self.config.spec, ins, pn, model.LIMB_FEATURE),
                                 [20.0, 15.0],
                             ]
@@ -599,8 +622,8 @@ class _WorkbenchState:
                 for ins in self.config.spec.instances:
                     for pn, ek in ed_3d:
                         all_edge_ids.add(model.feature_id(ins, pn, ek))
-                    for pn, lk in model.model_limbs(self.config.spec, self.config.spec.initial_dims()):
-                        all_edge_ids.add(model.feature_id(ins, pn, lk))
+                    for pn, _w in _limb_prims(self.config.spec, self.config.spec.initial_dims()):
+                        all_edge_ids.add(model.feature_id(ins, pn, model.LIMB_FEATURE))
             for pm in marks_by_set.values():
                 for mf in pm.values():
                     all_edge_ids.update(mf.edge_states)
@@ -696,6 +719,22 @@ class _WorkbenchState:
 
             limbs_2d: list[dict[str, Any]] = []
             for lb in (mod_geom or {}).get("limbs", []):
+                if lb.get("kind") == "round":
+                    # silhouette of a cylinder or cone: convex hull of its two projected end circles
+                    # (what bundle.round_limb_residuals scores); drawn closed
+                    ring = model.round_outline_points(
+                        {k: (np.asarray(lb[k], dtype=float) if k in ("centre", "up") else lb[k])
+                         for k in ("centre", "up", "height", "r0", "r1")}, 128,
+                    )
+                    pc = ring @ R.T + t
+                    if np.all(pc[:, 2] > 10.0):
+                        q = _project_cam_pts(pc, f_px, w, h, pp)
+                        hull = cv2.convexHull(q.astype(np.float32)).reshape(-1, 2)
+                        poly = [[round(float(a), 2), round(float(b), 2)] for a, b in np.vstack([hull, hull[:1]])]
+                        limbs_2d.append({"id": lb["id"], "runs": [poly], "closed": True})
+                    else:
+                        limbs_2d.append({"id": lb["id"], "runs": [], "closed": True})
+                    continue
                 cam_c = -R.T @ t
                 runs = model.dome_horizon_runs(
                     cam_c,

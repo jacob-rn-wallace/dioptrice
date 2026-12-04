@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -481,3 +482,174 @@ def test_workbench_dome_horizon_marks_solve_and_overlay():
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+
+def _serve_project(tmpdir, set_name, spec_dict, mfs):
+    proj = Path(tmpdir) / "proj"
+    photos_dir = proj / "photos"
+    photos_dir.mkdir(parents=True)
+    (proj / "model.json").write_text(json.dumps(spec_dict), encoding="utf-8")
+    dummy = np.full((60, 80, 3), 90, dtype=np.uint8)
+    for mf in mfs:
+        marks.save_mark_file(mf, proj / f"{set_name}-marks" / f"{set_name}-marks-{mf.photo_id}.json")
+        cv2.imwrite(str(photos_dir / f"{mf.photo_id}.png"), dummy)
+    srv, _cfg = create_workbench_server(
+        project_root=proj, image_dir=photos_dir, model_path=proj / "model.json", ref_path=None,
+        solve_out=proj / "solve.json", port=0,
+    )
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, t, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def _clicks_vs_overlay(rep, lid, mf):
+    """Largest exact distance from a marked click to the predicted outline drawn for ``lid``."""
+    runs = [np.asarray(r, dtype=float) for lb in rep["limbs"] if lb["id"] == lid for r in lb["runs"]]
+    assert runs and all(len(r) >= 3 for r in runs)
+    A = np.vstack([r[:-1] for r in runs])
+    B = np.vstack([r[1:] for r in runs])
+    E = B - A
+
+    def dist(p):
+        t = np.clip(((p - A) * E).sum(axis=1) / np.maximum((E * E).sum(axis=1), 1e-12), 0.0, 1.0)
+        return float(np.min(np.linalg.norm(p - (A + t[:, None] * E), axis=1)))
+
+    return max(dist(c) for c in np.asarray(mf.edges[lid].points, dtype=float))
+
+
+def test_workbench_lists_marks_solves_and_overlays_round_solid_outlines():
+    """Cylinders and cones flow through the workbench like domes: listing, marks, solve and overlay."""
+    import test_round as rnd
+    import test_tilt as tilt
+
+    # --- upright cylinder (tank) and cone (roof) of one silo
+    spec, truth, mfs, n_limb = rnd._build(31)
+    assert n_limb >= 8
+    lids = {pn: model.feature_id("S", pn, model.LIMB_FEATURE) for pn in ("tank", "roof")}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        srv, t, base = _serve_project(tmpdir, "silo", rnd._spec_dict(), mfs)
+        try:
+            project = _get_json(base + "/api/project")
+            limbs = {lb["id"]: lb for lb in project["model"]["limbs"]}
+            assert set(limbs) == set(lids.values())
+            tank, roof = limbs[lids["tank"]], limbs[lids["roof"]]
+            assert tank["kind"] == "round" and roof["kind"] == "round"
+            assert len(tank["centre"]) == 3 and abs(np.linalg.norm(tank["up"]) - 1.0) < 1e-5
+            assert tank["height"] > 0 and tank["r0"] > 0 and tank["r1"] == tank["r0"]  # a cylinder
+            assert roof["r0"] > 0 and roof["r1"] == 0.0  # a full cone
+            for lid in lids.values():
+                assert lid in project["edge_ids"]
+                assert any(f[0] == lid and "OUTLINE" in f[2] for f in project["feature_sets"]["silo"]), lid
+            solved = _post_json(base + "/api/solve", {"mode": "model"})["solve"]
+            assert solved["limb_rms_px2000"] is not None and solved["limb_rms_px2000"] < 3.0
+            for lid in lids.values():
+                pid = next(m.photo_id for m in mfs if lid in m.edges)
+                rep = _get_json(base + f"/api/reproject?photo={pid}")
+                mf = next(m for m in mfs if m.photo_id == pid)
+                gap = _clicks_vs_overlay(rep, lid, mf)
+                assert gap < 3.0, f"predicted outline of {lid} misses marked clicks by {gap:.1f} px"
+                assert all(lb.get("closed") for lb in rep["limbs"] if lb["id"] == lid)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    # --- a tilted cylinder: the axis in the payload follows the rotation
+    spec_t, truth_t, mfs_t, n_t = tilt._build(41, 25.0)
+    d = tilt._spec_dict()
+    d["angles"]["tilt"]["guess"] = 25.0
+    lid_t = model.feature_id("A", "arm", model.LIMB_FEATURE)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        srv, t, base = _serve_project(tmpdir, "arm", d, mfs_t)
+        try:
+            project = _get_json(base + "/api/project")
+            arm = next(lb for lb in project["model"]["limbs"] if lb["id"] == lid_t)
+            up = np.asarray(arm["up"])
+            assert abs(math.degrees(math.acos(up[1])) - 25.0) < 0.01, up  # tilted 25 degrees off vertical
+            # marks saved through the endpoint load again, with the outline kept as an edge-kind entry
+            pid = next(m.photo_id for m in mfs_t if lid_t in m.edges)
+            mf = next(m for m in mfs_t if m.photo_id == pid)
+            path = Path(tmpdir) / "proj" / "arm-marks" / f"arm-marks-{pid}.json"
+            out = _post_json(base + "/api/marks", {"photo": pid, "set": "arm", "data": {**json.loads(path.read_text()), "tool": "dioptrice_marker v1"}})
+            reloaded = marks.load_mark_file(
+                json.loads((Path(tmpdir) / "proj" / out["saved"]).read_text()), photo_id=pid, feature_set="arm"
+            )
+            assert lid_t in reloaded.edges and len(reloaded.edges[lid_t].points) >= 5
+            solved = _post_json(base + "/api/solve", {"mode": "model"})["solve"]
+            assert solved["limb_rms_px2000"] is not None and solved["limb_rms_px2000"] < 3.0
+            assert abs(solved["dims"]["tilt"] - 25.0) < 1.5, solved["dims"]["tilt"]
+            rep = _get_json(base + f"/api/reproject?photo={pid}")
+            assert _clicks_vs_overlay(rep, lid_t, mf) < 3.0
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+
+_LIMB_TOOL_JS = """<pre id="hzout">PENDING</pre><script>
+(async () => { const sleep = ms => new Promise(r => setTimeout(r, ms)); const out = {};
+ try {
+  for (let i = 0; i < 200 && !(window.APP && APP.project && APP.viewers && APP.viewers[0].photo && APP.project.model); i++) await sleep(50);
+  await sleep(300);
+  out.kinds = (APP.project.model.limbs || []).map(l => l.kind + ':' + l.id);
+  document.getElementById('t-limb').click();
+  out.tool = APP.tool;
+  for (let k = 0; k < 6; k++) handleLimbClick(0, 8 + k * 9, 14 + k * 4);
+  out.pending = APP.viewers[0].pendingLimb && APP.viewers[0].pendingLimb.fid;
+  out.nPending = APP.viewers[0].pendingLimb && APP.viewers[0].pendingLimb.points.length;
+  cancelLimb(0, true); out.afterBackspace = APP.viewers[0].pendingLimb.points.length;  // Backspace removes the last click
+  handleLimbClick(0, 60, 40);
+  await finishLimb(0);                                                                   // Enter finishes and saves
+  const m = getMarksObj(APP.viewers[0].photo, APP.activeSet);
+  out.saved = Object.fromEntries(Object.entries(m.edges).map(([k, e]) => [k, e.points.length]));
+  out.photo = APP.viewers[0].photo; out.set = APP.activeSet;
+  out.listed = (APP.project.feature_sets[APP.activeSet] || []).filter(f => f[0].endsWith('_limb')).map(f => f[0]);
+ } catch (e) { out.exception = String(e && e.stack || e); }
+ document.getElementById('hzout').textContent = 'JSON' + JSON.stringify(out);
+})();</script>"""
+
+
+def test_workbench_outline_tool_accepts_round_solids_in_a_real_browser():
+    import html as _html
+    import shutil
+    import subprocess
+
+    import test_round as rnd
+    import dioptrice.ui.server as ui_server
+
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    if chrome is None:
+        return  # no browser available: skipped
+    spec, truth, mfs, _ = rnd._build(31, with_limbs=False)  # no outline marks yet: the tool starts from none
+    original = ui_server._render_workbench_html
+    ui_server._render_workbench_html = lambda cfg: original(cfg).replace(b"</body>", _LIMB_TOOL_JS.encode() + b"</body>")
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srv, t, base = _serve_project(tmpdir, "silo", rnd._spec_dict(), mfs)
+            try:
+                dom = subprocess.run(
+                    [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmpdir}/prof",
+                     "--virtual-time-budget=20000", "--dump-dom", base + "/"],
+                    capture_output=True, text=True, timeout=120,
+                ).stdout
+                marker = '<pre id="hzout">JSON'
+                start = dom.index(marker) + len(marker)
+                res = json.loads(_html.unescape(dom[start : dom.index("</pre>", start)]))
+                assert "exception" not in res, res
+                lids = {model.feature_id("S", pn, model.LIMB_FEATURE) for pn in ("tank", "roof")}
+                assert {k.split(":", 1)[1] for k in res["kinds"] if k.startswith("round:")} == lids, res["kinds"]
+                assert res["tool"] == "limb" and res["pending"] in lids, res
+                assert res["nPending"] == 6 and res["afterBackspace"] == 5, res
+                # Enter saved the outline as an edge-kind entry with 6 points, and the file loads again
+                fid = res["pending"]
+                assert res["saved"][fid] == 6, res
+                assert res["listed"] and set(res["listed"]) == lids, res
+                f = Path(tmpdir) / "proj" / "silo-marks" / f"silo-marks-{res['photo']}.json"
+                again = marks.load_mark_file(json.loads(f.read_text()), photo_id=res["photo"], feature_set="silo")
+                assert len(again.edges[fid].points) == 6
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+    finally:
+        ui_server._render_workbench_html = original

@@ -36,6 +36,7 @@ Honest limits:
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 import math
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -96,6 +97,8 @@ class BundleOptions:
     distortion_prior: float = 0.1  # sigma of the zero-centred prior on each k (normalised radius)
     distortion_min_marks: int = 15  # a camera with fewer marks still fits k, but it is reported as not reliable
     distortion_straightness: bool = False  # opt in: edges of 3+ clicks add straightness residuals (they lower the reported k sd without improving k)
+    length_bound_factor: float = 10.0  # a free length stays within start/F .. start*F; a result at the bound is flagged
+    staged_lengths: bool = True  # outline-only models: fit poses with lengths fixed at their guess, then free them
     distortion_share: str = "none"  # "camera": photographs with the same mark-file `camera` metadata share one k
 
 
@@ -219,6 +222,7 @@ class ModelBundleResult:
     limb_rms_px2000: float | None = None
     straightness_rms_px2000: float | None = None  # RMS bend of 3+ click edges once undistorted (distortion on)
     checks: list[dict[str, Any]] = field(default_factory=list)  # held-out ``known`` sizes: measured vs stated
+    notes: list[str] = field(default_factory=list)  # how the solve started, and what is unobservable by design
 
 
 def _cam_vec_from_estimate(est: CameraPoseEstimate | CameraResult) -> np.ndarray:
@@ -1117,6 +1121,102 @@ def facade_edge_residuals(
     )
 
 
+def seed_round_instance_poses(
+    spec: ModelSpec,
+    dims: Mapping[str, float],
+    limb_obs: Mapping[str, Mapping[str, np.ndarray]],
+    limb_lookup: Mapping[str, tuple[str, str]],
+    cam_vecs: Mapping[str, np.ndarray],
+    sizes: Mapping[str, tuple[int, int]],
+    instances: Sequence[str],
+    *,
+    n_starts: int = 48,
+    seed: int = 0,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Start poses for model instances observed only by the outlines of round solids.
+
+    The cameras are taken as known (approximate is enough). For each instance seen in two or
+    more photographs: the mean of its clicks in every photograph is a ray towards the instance;
+    the rays are intersected for a start position, and the pose (rotation vector and translation)
+    is then refined from ``n_starts`` random rotations by robust least squares on the outline
+    residuals (``round_limb_residuals``), keeping the lowest cost. Rotation about a cylinder's own
+    axis does not change its outline, so it is left at whatever the fit reached.
+
+    Instances with fewer than two photographs, or whose outlines cannot be fitted (cost not
+    finite), are left out of the result: the caller keeps the identity pose for them. Dome
+    horizons are not used. This does not estimate cameras; give the solver ``initial_cameras``.
+    """
+    from scipy.spatial.transform import Rotation
+
+    rng_seed = np.random.SeedSequence(seed)
+    marks_of: dict[str, list[tuple[str, str, np.ndarray]]] = {}
+    for pid, per in limb_obs.items():
+        for lid, pts in per.items():
+            ins, pn = limb_lookup[lid]
+            if len(pts) >= 3 and ins in instances and pid in cam_vecs:
+                marks_of.setdefault(ins, []).append((pid, pn, np.asarray(pts, dtype=float)))
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    loc = model.model_round_limbs(spec, dims)
+    for k, ins in enumerate(instances):
+        mk = marks_of.get(ins, [])
+        pids = sorted({m[0] for m in mk})
+        if len(pids) < 2:
+            continue
+        prims = sorted({m[1] for m in mk})
+        c_ref = np.mean([loc[(pn, model.LIMB_FEATURE)]["centre"] for pn in prims], axis=0)
+        # a ray through the mean click of each photograph, intersected
+        rays_cam, rays_px, rays_sz = [], [], []
+        for pid in pids:
+            allpts = np.vstack([m[2] for m in mk if m[0] == pid])
+            rays_cam.append(cam_vecs[pid])
+            rays_px.append(tuple(allpts.mean(axis=0)))
+            rays_sz.append(sizes[pid])
+        tri = triangulate_point(rays_cam, rays_px, rays_sz)
+        if tri is None:
+            continue
+        X0 = tri[0]
+        geo = []
+        for pid, pn, pts in mk:
+            cv_ = cam_vecs[pid]
+            w, h = sizes[pid]
+            R_c = cv2.Rodrigues(cv_[:3])[0]
+            geo.append((pn, pts, R_c, cv_[3:6], math.exp(float(cv_[6])), w / 2.0 + float(cv_[7]), h / 2.0 + float(cv_[8]), 2000.0 / max(w, h)))
+
+        def resid(x: np.ndarray) -> np.ndarray:
+            R_i = cv2.Rodrigues(x[:3])[0]
+            parts = []
+            for pn, pts, R_c, t_c, f, cx, cy, sc in geo:
+                lm = loc[(pn, model.LIMB_FEATURE)]  # the instance pose turns the model frame's limb
+                lw = dict(lm, centre=R_i @ lm["centre"] + x[3:6], up=R_i @ lm["up"])
+                parts.append(round_limb_residuals(R_c, t_c, f, cx, cy, lw, pts, n=48) * sc)
+            return np.concatenate(parts)
+
+        rots = Rotation.random(n_starts, random_state=np.random.default_rng(rng_seed.spawn(1)[0]))
+        screened: list[tuple[float, np.ndarray]] = []
+        for rot in rots:  # a few iterations from every start, then refine only the best few
+            R0 = rot.as_matrix()
+            x0 = np.concatenate([cv2.Rodrigues(R0)[0].ravel(), X0 - R0 @ c_ref])
+            try:
+                sol = least_squares(resid, x0, loss="soft_l1", f_scale=3.0, max_nfev=8, method="trf")
+            except (ValueError, np.linalg.LinAlgError):
+                continue
+            if np.isfinite(sol.cost):
+                screened.append((float(sol.cost), sol.x))
+        if not screened:
+            continue
+        screened.sort(key=lambda c: c[0])
+        best_x, best_cost = None, math.inf
+        for _c, x in screened[:4]:
+            sol = least_squares(resid, x, loss="soft_l1", f_scale=3.0, max_nfev=40, method="trf")
+            if np.isfinite(sol.cost) and sol.cost < best_cost:
+                best_x, best_cost = sol.x, float(sol.cost)
+        if best_x is None:
+            continue
+        sol = least_squares(resid, best_x, loss="soft_l1", f_scale=3.0, max_nfev=60, method="trf")
+        out[ins] = (cv2.Rodrigues(sol.x[:3])[0], sol.x[3:6].copy())
+    return out
+
+
 def _match_model_edges(
     spec: ModelSpec,
     edge_obs: Mapping[str, Mapping[str, tuple[np.ndarray, np.ndarray]]],
@@ -1416,6 +1516,32 @@ def solve_model_bundle(
         for pn in sorted({k[0] for k in model.model_limbs(spec, _d0)} | round_pns)
     }
     limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids)
+    solve_notes: list[str] = []
+
+    if opts.staged_lengths and limb_obs and not edge_map and not point_map and not active_ref and spec.free_symbols():
+        # Outline-only models start badly with the lengths free: fit the poses (and cameras) with every
+        # free length fixed at its guess first, then free the lengths from that solution.
+        start_dims = dict(initial_dims or spec.initial_dims())
+        fixed_spec = dataclasses.replace(
+            spec, dims={k: (start_dims[k] if v is None else v) for k, v in spec.dims.items()}
+        )
+        try:
+            first = solve_model_bundle(
+                fixed_spec, mark_files, reference=reference, initial_cameras=initial_cameras,
+                initial_poses=initial_poses, fix_instance_poses=fix_instance_poses, skip_photos=skip,
+                options=dataclasses.replace(opts, staged_lengths=False), focal_guesses=focal_guesses,
+            )
+        except (BundleError, ValueError, IndexError, np.linalg.LinAlgError):
+            first = None  # the plain solve below still runs
+        if first is not None:
+            initial_cameras, initial_poses = first.cameras, first.poses
+            solve_notes.extend(n for n in first.notes if "seeded from their outlines" in n)
+            initial_dims = {**start_dims, **{k: v for k, v in first.dims.items() if k in spec.angles}}
+            solve_notes.append(
+                "Started in two stages: poses and cameras first with every free length held at its guess "
+                f"(outline rms {first.limb_rms_px2000 if first.limb_rms_px2000 is not None else float('nan'):.2f} px), "
+                "then the lengths freed."
+            )
 
     dims_start = dict(initial_dims or spec.initial_dims())
     for _a, _v in spec.angle_defaults().items():
@@ -1469,7 +1595,14 @@ def solve_model_bundle(
         f_starts = {pid: float(math.exp(c[6])) for pid, c in cam_vecs.items()}
 
     if not cam_vecs:
-        raise BundleError("Could not initialize any cameras for model bundle")
+        raise BundleError(
+            "Could not initialize any cameras for model bundle"
+            + (
+                ": a model seen only by round-solid outlines (no edges, points or reference) cannot "
+                "estimate its cameras; give approximate cameras as initial_cameras"
+                if limb_obs and not edge_map and not point_map and not active_ref else ""
+            )
+        )
 
     posed = sorted(cam_vecs)
     c_idx_map = {pid: i for i, pid in enumerate(posed)}
@@ -1477,6 +1610,25 @@ def solve_model_bundle(
     sc2000 = [2000.0 / max(sz) for sz in posed_sizes]
     ref_mask = [pid in ref_posed for pid in posed]
     f_arr = np.asarray([f_starts[pid] for pid in posed], dtype=float)
+
+    # Instances seen only by round-solid outlines have no edges or points to start from: seed their
+    # poses from the outlines in two or more photographs (cameras taken as given).
+    seeded_instances: list[str] = []
+    if initial_poses is None and limb_obs:
+        edge_pt_instances = {v[0] for v in edge_map.values()} | {v[0] for v in point_map.values()}
+        cand = [ins for ins in spec.instances if ins not in edge_pt_instances]
+        if cand:
+            for _a, _v in spec.angle_defaults().items():
+                dims_start.setdefault(_a, _v)
+            got = seed_round_instance_poses(spec, dims_start, limb_obs, limb_lookup, cam_vecs, sizes, cand)
+            for ins, pose in got.items():
+                poses_start[ins] = pose
+                seeded_instances.append(ins)
+            if seeded_instances:
+                solve_notes.append(
+                    "Start poses of " + ", ".join(seeded_instances) + " were seeded from their outlines in two or "
+                    "more photographs (multi-start over rotations; cameras taken as given)."
+                )
 
     # Determine which model dimensions are free (fix one if unscaled model-only solve)
     free_all = spec.free_symbols()
@@ -1488,6 +1640,7 @@ def solve_model_bundle(
     free_syms = free_all[1:] if fix_scale_sym else free_all
     free_angs = spec.free_angles()  # angle symbols (degrees) are fitted linearly, after the log lengths
     nL = len(free_syms)
+    len_bounds: tuple[np.ndarray, np.ndarray] | None = None
     nD = nL + len(free_angs)
     scale_scan = initial_cameras is None and not active_ref and not fix_scale_sym and len(free_all) < len(spec.dims)
     ang_prior = [(j, a) for j, a in enumerate(free_angs) if spec.angles[a].prior_sd]
@@ -1735,7 +1888,7 @@ def solve_model_bundle(
             return np.asarray(out + pri, dtype=float)
 
         nx = nD + 6 * nI + cp * nfc
-        if nx == 0:
+        if nx <= 1:  # nothing to fit, or one parameter (scipy's 2-D trust region needs two): next stage
             continue
         n_poly_rows = sum(len(v) for v in mod_poly.values()) if kd else 0
         n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms)) + n_limb_rows + n_poly_rows
@@ -1834,15 +1987,18 @@ def solve_model_bundle(
             I0 = I_base.copy()
             if nI:
                 I0[:, 3:6] *= best_s
+        if len_bounds is None:  # a free length stays within a factor of its start (after any scale scan)
+            lf = math.log(max(opts.length_bound_factor, 1.0 + 1e-9))
+            len_bounds = (D0[:nL] - lf, D0[:nL] + lf)
         x0 = np.concatenate(
             [D0, I0.ravel() if nI else np.zeros(0), C0[free_cams, :cp].ravel() if nfc else np.zeros(0)]
         )
         lo_c, hi_c = _camera_bounds([posed_sizes[c] for c in free_cams], opts, kd)
         lo = np.asarray(
-            [math.log(1e-3)] * nL + [spec.angles[a].lo for a in free_angs] + [-np.inf] * (6 * nI) + lo_c, dtype=float
+            list(len_bounds[0]) + [spec.angles[a].lo for a in free_angs] + [-np.inf] * (6 * nI) + lo_c, dtype=float
         )
         hi = np.asarray(
-            [math.log(1e6)] * nL + [spec.angles[a].hi for a in free_angs] + [np.inf] * (6 * nI) + hi_c, dtype=float
+            list(len_bounds[1]) + [spec.angles[a].hi for a in free_angs] + [np.inf] * (6 * nI) + hi_c, dtype=float
         )
 
         r0 = resid(x0)
@@ -1909,6 +2065,22 @@ def solve_model_bundle(
             else:
                 sd_out[sym] = float(final_dims[sym] * math.sqrt(s2) / perp_norm)
 
+    if len_bounds is not None:
+        for i, sym in enumerate(free_syms):
+            xl = math.log(max(final_dims[sym], 1e-300))
+            if xl <= len_bounds[0][i] + 0.02 or xl >= len_bounds[1][i] - 0.02:
+                warnings.append(
+                    f"Dimension {sym!r} ended at its bound ({math.exp(len_bounds[0][i]):.4g} to "
+                    f"{math.exp(len_bounds[1][i]):.4g}, a factor of {opts.length_bound_factor:g} around its start): "
+                    "the solve stalled or the size is not determined; do not read the value."
+                )
+    roll_ins = sorted({limb_lookup[lid][0] for per in limb_obs.values() for lid in per if limb_lookup[lid][1] in round_pns})
+    if roll_ins:
+        solve_notes.append(
+            "Rotation about the axis of a round solid does not change its outline, so it is not observable "
+            "(and not needed): " + ", ".join(roll_ins) + "."
+        )
+
     # Held-out known sizes (role "check"): solved from the photographs, never used in the fit
     known_checks: list[dict[str, Any]] = []
     for ksym, ks in spec.known.items():
@@ -1917,14 +2089,23 @@ def solve_model_bundle(
         sd_k = sd_out.get(ksym, math.nan)
         diff = float(final_dims[ksym]) - ks.value
         determined = math.isfinite(sd_k)
+        # a check can only pass if the measurement is informative: its sd no larger than the tolerance
+        # (or 5 percent of the stated size when the tolerance is zero); otherwise "within 2 sd" is vacuous
+        informative = determined and sd_k <= max(ks.tol, 0.05 * ks.value)
         known_checks.append({
             "symbol": ksym, "expected": ks.value, "tol": ks.tol, "source": ks.source,
             "measured": float(final_dims[ksym]), "sd": sd_k, "diff": diff,
             "z": diff / sd_k if determined and sd_k > 0 else None,
-            "passed": bool(determined and abs(diff) <= ks.tol + 2.0 * sd_k),
+            "informative": bool(informative),
+            "passed": bool(informative and abs(diff) <= ks.tol + 2.0 * sd_k),
         })
         if not determined:
             warnings.append(f"Check {ksym!r} cannot be evaluated: the size is NOT determined by the bundle.")
+        elif not informative:
+            warnings.append(
+                f"Check {ksym!r} is not informative: its sd {sd_k:.3g} is larger than the tolerance "
+                f"{max(ks.tol, 0.05 * ks.value):.3g}, so it cannot confirm the stated {ks.value:g} ({ks.source})."
+            )
         elif abs(diff) > ks.tol + 2.0 * sd_k:
             warnings.append(
                 f"Check {ksym!r} FAILED: measured {final_dims[ksym]:.2f} vs stated {ks.value:g} "
@@ -2059,4 +2240,5 @@ def solve_model_bundle(
         limb_rms_px2000=float(math.sqrt(float(np.mean(limb_err2)))) if limb_err2 else None,
         straightness_rms_px2000=float(math.sqrt(float(np.mean(straight_err2)))) if straight_err2 else None,
         checks=known_checks,
+        notes=solve_notes,
     )
