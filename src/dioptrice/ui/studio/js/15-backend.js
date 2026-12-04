@@ -9,7 +9,9 @@ function buildBackendPayload() {
   Object.entries(SolvedBlocks).forEach(([id, sb]) => {
     world_edges[id] = sb.localGeom.edges.map(([i, j]) => [sb.worldVerts[i], sb.worldVerts[j]]);
   });
+  const dsel = document.getElementById('be-distortion');
   return {
+    distortion: dsel ? dsel.value : 'none',
     symbols: JSON.parse(JSON.stringify(State.symbols)),
     blocks: JSON.parse(JSON.stringify(State.blocks)),
     world_edges,
@@ -40,6 +42,7 @@ function applyBackendResult(rep) {
     if (!cam) continue;
     cam.ext = { ...c.ext };
     cam.intr.f = c.intr.f; cam.intr.u0 = c.intr.u0; cam.intr.v0 = c.intr.v0;
+    if (c.intr.k1 !== undefined) { cam.intr.k1 = c.intr.k1; cam.intr.k2 = c.intr.k2 || 0; }
   }
   State.backendReport = rep;
   // links the audit found suspect (excluded from the solution or still fitting badly), drawn in red
@@ -72,6 +75,7 @@ function renderBackendReport(rep) {
     `<td><span class="be-chip be-${s.status.replace(' ', '-')}">${escHtml(s.status)}</span></td></tr>`).join('');
   const camRows = Object.entries(rep.cameras).map(([id, c]) =>
     `<tr><td class="mono">${escHtml(id)}</td><td class="mono">f ${c.intr.f.toFixed(0)}</td>` +
+    (c.intr.k1 === undefined ? '' : `<td class="mono">k1 ${c.intr.k1.toFixed(3)}${c.k_sd ? ' ± ' + c.k_sd[0].toFixed(3) : ''}</td>`) +
     `<td class="mono">${c.rms_px2000.toFixed(2)} px</td><td class="mono">${c.n_links} links</td></tr>`).join('');
   const list = (items, cls) => items.length
     ? `<ul class="be-list ${cls}">${items.map(t => `<li>${escHtml(t)}</li>`).join('')}</ul>` : '';

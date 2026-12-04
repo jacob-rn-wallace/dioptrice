@@ -349,6 +349,13 @@
 
           <div class="sec-card">
             <div class="sec-head"><span>Backend Solve (Python)</span></div>
+            <label class="be-foot" style="display:flex;gap:6px;align-items:center;margin:0 0 6px;">Lens distortion
+              <select id="be-distortion" style="flex:1;">
+                <option value="none">none (ignore k1, k2)</option>
+                <option value="k1">k1 per camera</option>
+                <option value="k1k2">k1 and k2 per camera</option>
+              </select>
+            </label>
             <button class="btn btn-primary" id="btn-solve-backend" style="width:100%;padding:6px 10px;">Solve with uncertainties</button>
             <div class="be-foot">Solves dimensions and cameras together, including focal length and principal point, and reports a standard deviation per dimension. Slower than the browser solver; needs the Studio opened through <span class="mono">dioptrice ui</span> at /studio/.</div>
             <div id="backend-report"></div>

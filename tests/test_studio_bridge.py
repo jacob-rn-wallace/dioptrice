@@ -151,6 +151,7 @@ def test_studio_project_round_trips_through_the_backend_solver():
     if data is None:
         return  # no browser available: skipped
     truth, truth_cams = data["truthSyms"], {c["id"]: c for c in data["truthCams"]}
+    assert data["payload"]["distortion"] == "none"  # the Solver tab's lens-distortion control defaults to off
     rep = sb.solve_studio_project(data["payload"])
 
     assert rep["overall_rms_px2000"] < 0.5  # the marks are exact, so the fit must be nearly perfect
