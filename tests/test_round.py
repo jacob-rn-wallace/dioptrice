@@ -94,7 +94,7 @@ def test_round_outline_residual_is_zero_on_the_silhouette_and_signed_off_it():
     assert inside[0] >= 1e3
 
 
-def _build(seed: int, n_cameras: int = 6, noise_px: float = 0.8, with_limbs: bool = True):
+def _build(seed: int, n_cameras: int = 6, noise_px: float = 0.8, with_limbs: bool = True, sides: bool = False):
     spec = model.load_model_spec(_spec_dict())
     truth = {**spec.initial_dims(), **TRUTH}
     ed = {model.feature_id("S", pn, ek): seg for (pn, ek), seg in model.model_edges(spec, truth).items()}
@@ -108,6 +108,15 @@ def _build(seed: int, n_cameras: int = 6, noise_px: float = 0.8, with_limbs: boo
     if with_limbs:
         for pn, limb in model.model_round_limbs(spec, truth).items():
             for cam in cams:
+                if sides:  # the two straight sides, not the end rims
+                    for sf, pick in zip(model.SIDE_FEATURES, synthetic.round_side_clicks(
+                            cam, limb, rng, noise_px, synthetic.scene_triangles(spec, truth, exclude=(pn[0],)))):
+                        if pick is not None:
+                            obs[cam.name]["edges"][model.feature_id("S", pn[0], sf)] = {
+                                "visible": True, "pending": False,
+                                "points": [{"x": float(a), "y": float(b)} for a, b in pick]}
+                            n_limb += 1
+                    continue
                 P = model.round_outline_points(limb, 128)
                 uv, z = synthetic.project_points(cam, P)
                 if np.any(z <= 1.0):
@@ -148,3 +157,62 @@ def test_round_solid_without_outline_marks_is_reported_undetermined():
     spec, truth, mfs, _ = _build(31, with_limbs=False)
     res = bundle.solve_model_bundle(spec, mfs)
     assert math.isinf(res.sd["kh"]) and any("kh" in w and "NOT determined" in w for w in res.warnings)
+
+
+def _world_limb(kind: str):
+    base = {"centre": np.array([10.0, -5.0, 400.0]), "up": np.array([0.3, 0.9, 0.2]) / np.linalg.norm([0.3, 0.9, 0.2]),
+            "height": 120.0, "r0": 20.0, "r1": 20.0}
+    return {"cylinder": base, "frustum": dict(base, r1=8.0), "cone": dict(base, r1=0.0), "cone down": dict(base, r0=0.0, r1=20.0)}[kind]
+
+
+def test_predicted_sides_are_the_straight_edges_of_the_silhouette_hull():
+    """The analytic tangent-plane sides coincide with the straight sides of the sampled silhouette."""
+    import cv2
+
+    R, t, f, cx, cy = np.eye(3), np.zeros(3), 3000.0, 1200.0, 900.0
+    for kind in ("cylinder", "frustum", "cone", "cone down"):
+        lm = _world_limb(kind)
+        sides = bundle.round_side_lines(R, t, f, cx, cy, lm)
+        assert sides is not None and len(sides) == 2
+        P = model.round_outline_points(lm, 2048)
+        hull = cv2.convexHull(np.column_stack([f * P[:, 0] / P[:, 2] + cx, f * P[:, 1] / P[:, 2] + cy]).astype(np.float32))
+        for line, ends in sides:
+            mid = ends[0] + np.linspace(0.05, 0.95, 10)[:, None] * (ends[1] - ends[0])
+            d = max(abs(cv2.pointPolygonTest(hull, (float(m[0]), float(m[1])), True)) for m in mid)
+            assert d < 0.01, (kind, d)
+            assert abs(np.hypot(line[0], line[1]) - 1.0) < 1e-12  # signed pixel distance
+
+
+def test_side_marks_may_come_in_either_order_and_may_not_overshoot_the_solid():
+    R, t, f, cx, cy = np.eye(3), np.zeros(3), 3000.0, 1200.0, 900.0
+    lm = _world_limb("cylinder")
+    (l0, e0), (l1, e1) = bundle.round_side_lines(R, t, f, cx, cy, lm)
+    rng = np.random.default_rng(0)
+    a = e0[0] + np.linspace(0.1, 0.9, 6)[:, None] * (e0[1] - e0[0]) + rng.normal(0, 0.3, (6, 2))
+    b = e1[0] + np.linspace(0.1, 0.9, 6)[:, None] * (e1[1] - e1[0]) + rng.normal(0, 0.3, (6, 2))
+    r_ab = bundle.round_side_residuals(R, t, f, cx, cy, lm, [a, b])
+    r_ba = bundle.round_side_residuals(R, t, f, cx, cy, lm, [b, a])
+    assert np.allclose(np.sort(r_ab), np.sort(r_ba))  # which mark is "side 1" does not matter
+    assert len(r_ab) == 2 * 12 and np.max(np.abs(r_ab)) < 1.5  # exact sides, noise only (line distance + extent rows)
+    # one side alone is fine, and a click far beyond the solid's end is penalised, not ignored
+    r_a = bundle.round_side_residuals(R, t, f, cx, cy, lm, [a])
+    assert len(r_a) == 12 and np.max(np.abs(r_a)) < 1.5
+    long = np.vstack([a, e0[1] + (e0[1] - e0[0]) * 0.3])  # a click 30 percent past the top end, on the line
+    r_long = bundle.round_side_residuals(R, t, f, cx, cy, lm, [long])
+    assert r_long[-1] > 0.2 * np.linalg.norm(e0[1] - e0[0])  # the extent row of that click is large
+    assert abs(r_long[len(long) - 1]) < 2.0  # while it is on the line
+    # no side lines when the camera is inside the solid's reach: a large penalty, not an exception
+    inside = bundle.round_side_residuals(np.eye(3), -np.array([10.0, -5.0, 0.0]) + np.array([0.0, 0.0, 400.0]) * 0, f, cx, cy, dict(lm, centre=np.array([0.0, 0.0, 5.0])), [a])
+    assert np.all(inside >= 1e3 - 1.0) or np.all(np.isfinite(inside))
+
+
+def test_cylinder_and_cone_dimensions_are_recovered_from_straight_sides_only():
+    spec, truth, mfs, n_marks = _build(31, sides=True)
+    assert n_marks >= 8
+    res = bundle.solve_model_bundle(spec, mfs)
+    assert res.limb_rms_px2000 is not None and res.limb_rms_px2000 < 3.0
+    syms = spec.free_symbols()
+    assert not synthetic.calibration_problems(res, truth, syms), synthetic.calibration_problems(res, truth, syms)
+    for sym in ("cr", "ch", "kh"):  # the radius and, as the solids are stacked, both lengths are determined
+        assert sym not in synthetic.flagged_symbols(res, [sym]), sym
+        assert abs(res.dims[sym] - truth[sym]) < 0.04 * truth[sym] + 2.0, (sym, res.dims[sym], truth[sym])

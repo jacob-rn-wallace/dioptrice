@@ -623,3 +623,36 @@ def mislink_edges(mark_files, n: int, seed: int):
         mf.edges[new] = marks.EdgeMark(id=new, points=em.points)
         wrong[(mf.photo_id, new)] = k
     return out, wrong
+
+
+def round_side_clicks(cam, limb, rng, noise_px: float, other_tris=None, n: int = 6, margin: float = 0.08):
+    """Clicks on the two straight silhouette sides of a cylinder or cone, as a person would place them.
+
+    ``limb`` is a world-frame round-solid dict (``model.model_round_limbs``). For each side, ``n`` points
+    are placed at random positions along the visible stretch (between ``margin`` and ``1 - margin`` of the
+    generator), clicks hidden behind ``other_tris`` are dropped, noise is added, and a side with fewer than
+    two clicks, or clicks outside the image, is not marked. Returns two entries, ``None`` for an unmarked
+    side, in a random order (which mark is "side 1" is arbitrary in a real photograph).
+    """
+    from dioptrice import bundle
+
+    geo = bundle._round_side_geometry(cam.R, cam.t, limb)
+    if geo is None:
+        return [None, None]
+    out = []
+    for j in rng.permutation(2):
+        _n, P = geo[int(j)]
+        tau = np.sort(rng.uniform(margin, 1.0 - margin, size=n))
+        P3 = P[0] + tau[:, None] * (P[1] - P[0])  # camera frame
+        uv = np.column_stack([
+            cam.f_px * P3[:, 0] / P3[:, 2] + cam.width / 2.0 + cam.pp_offset[0],
+            cam.f_px * P3[:, 1] / P3[:, 2] + cam.height / 2.0 + cam.pp_offset[1],
+        ])
+        keep = np.ones(len(uv), dtype=bool) if other_tris is None else visible_clicks(cam, uv, other_tris, P3[:, 2])
+        if keep.sum() < 2:
+            out.append(None)
+            continue
+        pick = uv[keep] + rng.normal(0.0, noise_px, size=(int(keep.sum()), 2))
+        bad = np.any(pick[:, 0] < 0) or np.any(pick[:, 0] >= cam.width) or np.any(pick[:, 1] < 0) or np.any(pick[:, 1] >= cam.height)
+        out.append(None if bad else pick)
+    return out

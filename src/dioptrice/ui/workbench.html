@@ -268,7 +268,7 @@
     <button id="t-select" class="active" title="Select / Move vertex (V)">Move<br>(V)</button>
     <button id="t-point" title="Mark point feature (P)">Point<br>(P)</button>
     <button id="t-edge" title="Mark line segment edge (E)">Edge<br>(E)</button>
-    <button id="t-limb" title="Mark the outline of a dome (where its surface curves out of view) or of a cylinder or cone (its silhouette): click 5+ points along the visible outline, leave hidden stretches unmarked; Enter or right-click finishes (H)">Horizon<br>(H)</button>
+    <button id="t-limb" title="Mark a dome's horizon: click 5+ points along the outline where the surface curves out of view; Enter or right-click finishes (H). Cylinders and cones are marked with the Edge tool (E): their two straight sides, not the end rims">Horizon<br>(H)</button>
     <button id="t-corr" title="Click model edge in World Viewer then click/place image feature (C)">Link<br>(C)</button>
     <button id="t-del" class="warn" title="Delete placed mark (X)">Del<br>(X)</button>
     <button id="t-nv" title="Mark active feature Not Visible (N)">N/Vis<br>(N)</button>
@@ -650,7 +650,7 @@ function drawImageViewer(vIdx) {
       g.fillStyle = pt.kind === 'ref' ? '#38b6ff' : '#35e86c';
       g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill();
     }
-    // Predicted dome horizon (curved part only) or round-solid silhouette (closed), dashed
+    // Predicted dome horizon (curved part only), dashed
     g.setLineDash([6, 4]);
     g.strokeStyle = '#ffa63a';
     for (const lb of rep.limbs || []) {
@@ -658,6 +658,15 @@ function drawImageViewer(vIdx) {
         g.beginPath();
         run.forEach((q, i) => { const [x, y] = toScreen(q[0], q[1]); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
         g.stroke();
+      }
+    }
+    // Predicted straight sides of cylinders and cones (the two silhouette edges, not the end rims), solid
+    g.setLineDash([]);
+    g.strokeStyle = '#ffa63a'; g.lineWidth = 1.5;
+    for (const rs of rep.sides || []) {
+      for (const sg of rs.segments || []) {
+        const [x1, y1] = toScreen(sg[0], sg[1]), [x2, y2] = toScreen(sg[2], sg[3]);
+        g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
       }
     }
     g.restore();
@@ -864,14 +873,14 @@ function handleLimbClick(vIdx, px, py) {
   const v = APP.viewers[vIdx];
   const m = getMarksObj(v.photo, APP.activeSet);
   const limbs = APP.project?.model?.limbs || [];
-  if (!limbs.length) { setStatus('This model has no dome, cylinder or cone: add one first', true); return; }
+  if (!limbs.length) { setStatus('This model has no dome (a cylinder or cone is marked with the Edge tool: its two straight sides)', true); return; }
   if (!v.pendingLimb) {
     const chosen = limbs.find(l => l.id === APP.activeFeature) || limbs.find(l => !m.edges[l.id]) || limbs[0];
     v.pendingLimb = { fid: chosen.id, points: [] };
   }
   v.pendingLimb.points.push({ x: px, y: py });
   const n = v.pendingLimb.points.length;
-  setStatus(`Outline ${v.pendingLimb.fid}: ${n} point(s). Click more along the visible silhouette (5+ advised; skip stretches that are hidden or edge-on); Enter or right-click finishes, Backspace removes the last, Esc cancels`);
+  setStatus(`Horizon ${v.pendingLimb.fid}: ${n} point(s). Click more along the outline (5+ advised); Enter or right-click finishes, Backspace removes the last, Esc cancels`);
   drawImageViewer(vIdx);
 }
 
@@ -879,7 +888,7 @@ async function finishLimb(vIdx) {
   const v = APP.viewers[vIdx];
   const pl = v.pendingLimb;
   if (!pl) return;
-  if (pl.points.length < 3) { setStatus('An outline needs at least 3 points (5 or more advised)', true); return; }
+  if (pl.points.length < 3) { setStatus('A horizon needs at least 3 points (5 or more advised)', true); return; }
   const m = getMarksObj(v.photo, APP.activeSet);
   APP.undoStack.push({ photo: v.photo, fset: APP.activeSet, snapshot: JSON.stringify(m) });
   m.edges[pl.fid] = { group: currentFeatureMeta(pl.fid)[1], visible: true, points: pl.points };
@@ -887,7 +896,7 @@ async function finishLimb(vIdx) {
   APP.activeFeature = pl.fid;
   v.pendingLimb = null;
   await saveMarks(v.photo, APP.activeSet);
-  setStatus(`Outline ${pl.fid} saved with ${pl.points.length} points`);
+  setStatus(`Horizon ${pl.fid} saved with ${pl.points.length} points`);
   renderFeatureList(); drawImageViewer(vIdx); drawWorldViewer();
 }
 

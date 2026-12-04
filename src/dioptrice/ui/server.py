@@ -174,6 +174,7 @@ def _serialize_model_geometry(
     edges_out: list[dict[str, Any]] = []
     points_out: list[dict[str, Any]] = []
     limbs_out: list[dict[str, Any]] = []
+    round_out: list[dict[str, Any]] = []
 
     box_quad_idx = (
         (0, 1, 3, 2),
@@ -290,12 +291,13 @@ def _serialize_model_geometry(
                 }
             )
         for (pn, _), lm in sorted(model.model_round_limbs(spec, dims, pose=inst_poses[ins]).items()):
-            limbs_out.append(
+            round_out.append(
                 {
                     "id": model.feature_id(ins, pn, model.LIMB_FEATURE),
+                    "side_ids": [model.feature_id(ins, pn, sf) for sf in model.SIDE_FEATURES],
                     "instance": ins,
                     "primitive": pn,
-                    "label": model.feature_label(spec, ins, pn, model.LIMB_FEATURE),
+                    "label": model.feature_label(spec, ins, pn, model.SIDE_FEATURES[0]),
                     "kind": "round",
                     "centre": [round(float(v), 3) for v in lm["centre"]],
                     "up": [round(float(v), 6) for v in lm["up"]],
@@ -363,14 +365,18 @@ def _serialize_model_geometry(
         "edges": edges_out,
         "points": points_out,
         "limbs": limbs_out,
+        "round_solids": round_out,
     }
 
 
 def _limb_prims(spec: ModelSpec, dims: Mapping[str, float]) -> list[tuple[str, str]]:
-    """``(primitive, group word)`` of every outline-observed primitive: domes, then round solids."""
-    return [(pn, "horizon") for (pn, _) in model.model_limbs(spec, dims)] + [
-        (pn, "outline") for (pn, _) in model.model_round_limbs(spec, dims)
-    ]
+    """``(primitive, group word)`` of every dome, whose curved horizon is marked with the Horizon tool."""
+    return [(pn, "horizon") for (pn, _) in model.model_limbs(spec, dims)]
+
+
+def _round_prims(spec: ModelSpec, dims: Mapping[str, float]) -> list[str]:
+    """Cylinders and cones: each is marked through its two straight silhouette sides (edge marks)."""
+    return [pn for (pn, _) in model.model_round_limbs(spec, dims)]
 
 
 def _place_to_dict(place: model.PlaceRelation | None) -> dict[str, Any] | None:
@@ -516,6 +522,18 @@ class _WorkbenchState:
                                 [20.0, 15.0],
                             ]
                         )
+                for pn in _round_prims(self.config.spec, self.config.spec.initial_dims()):
+                    for k, sf in enumerate(model.SIDE_FEATURES):
+                        sid = model.feature_id(ins, pn, sf)
+                        if sid not in seen_ids:
+                            entries.append(
+                                [
+                                    sid,
+                                    f"{ins}:{pn} sides",
+                                    model.feature_label(self.config.spec, ins, pn, sf),
+                                    [20.0 + 12.0 * k, 15.0],
+                                ]
+                            )
             out[self.config.default_set] = entries
         if self.config.reference is not None:
             active = self.config.reference.active_features()
@@ -624,6 +642,10 @@ class _WorkbenchState:
                         all_edge_ids.add(model.feature_id(ins, pn, ek))
                     for pn, _w in _limb_prims(self.config.spec, self.config.spec.initial_dims()):
                         all_edge_ids.add(model.feature_id(ins, pn, model.LIMB_FEATURE))
+                    for pn in _round_prims(self.config.spec, self.config.spec.initial_dims()):
+                        all_edge_ids.add(model.feature_id(ins, pn, model.LIMB_FEATURE))  # an older whole-outline mark
+                        for sf in model.SIDE_FEATURES:
+                            all_edge_ids.add(model.feature_id(ins, pn, sf))
             for pm in marks_by_set.values():
                 for mf in pm.values():
                     all_edge_ids.update(mf.edge_states)
@@ -717,24 +739,20 @@ class _WorkbenchState:
                         }
                     )
 
+            sides_2d: list[dict[str, Any]] = []
+            for rs in (mod_geom or {}).get("round_solids", []):
+                # the two straight silhouette sides of a cylinder or cone (exact tangent planes through the camera)
+                lim = {k: (np.asarray(rs[k], dtype=float) if k in ("centre", "up") else rs[k])
+                       for k in ("centre", "up", "height", "r0", "r1")}
+                pred = bundle.round_side_lines(R, t, f_px, w / 2.0 + pp[0], h / 2.0 + pp[1], lim)
+                segs = []
+                if pred is not None:
+                    for _line, ends in pred:
+                        segs.append([round(float(ends[0, 0]), 2), round(float(ends[0, 1]), 2),
+                                     round(float(ends[1, 0]), 2), round(float(ends[1, 1]), 2)])
+                sides_2d.append({"id": rs["id"], "side_ids": rs["side_ids"], "segments": segs})
             limbs_2d: list[dict[str, Any]] = []
             for lb in (mod_geom or {}).get("limbs", []):
-                if lb.get("kind") == "round":
-                    # silhouette of a cylinder or cone: convex hull of its two projected end circles
-                    # (what bundle.round_limb_residuals scores); drawn closed
-                    ring = model.round_outline_points(
-                        {k: (np.asarray(lb[k], dtype=float) if k in ("centre", "up") else lb[k])
-                         for k in ("centre", "up", "height", "r0", "r1")}, 128,
-                    )
-                    pc = ring @ R.T + t
-                    if np.all(pc[:, 2] > 10.0):
-                        q = _project_cam_pts(pc, f_px, w, h, pp)
-                        hull = cv2.convexHull(q.astype(np.float32)).reshape(-1, 2)
-                        poly = [[round(float(a), 2), round(float(b), 2)] for a, b in np.vstack([hull, hull[:1]])]
-                        limbs_2d.append({"id": lb["id"], "runs": [poly], "closed": True})
-                    else:
-                        limbs_2d.append({"id": lb["id"], "runs": [], "closed": True})
-                    continue
                 cam_c = -R.T @ t
                 runs = model.dome_horizon_runs(
                     cam_c,
@@ -757,6 +775,7 @@ class _WorkbenchState:
                 "edges": edges_2d,
                 "points": pts_2d,
                 "limbs": limbs_2d,
+                "sides": sides_2d,
             }
 
     def run_solve(

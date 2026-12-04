@@ -47,7 +47,7 @@ def _truth_poses(seed: int):
     return poses
 
 
-def _build(seed: int, n_cameras: int = 3, noise_px: float = 2.0, n_clicks: int = 24, size=(6000, 4000)):
+def _build(seed: int, n_cameras: int = 3, noise_px: float = 2.0, n_clicks: int = 24, size=(6000, 4000), marks_kind: str = "outline"):
     spec = model.load_model_spec(_spec_dict())
     dims = {**spec.initial_dims(), "r": RADIUS, "h": LENGTH}
     poses = _truth_poses(seed)
@@ -62,6 +62,12 @@ def _build(seed: int, n_cameras: int = 3, noise_px: float = 2.0, n_clicks: int =
     for ins, lm in limbs.items():
         others = np.concatenate([tr for k, tr in per_inst.items() if k != ins])
         for cam in cams:
+            if marks_kind == "sides":
+                for sf, pick in zip(model.SIDE_FEATURES, synthetic.round_side_clicks(cam, lm, rng, noise_px, others)):
+                    if pick is not None:
+                        obs[cam.name]["edges"][model.feature_id(ins, "c", sf)] = {
+                            "visible": True, "pending": False, "points": [{"x": float(a), "y": float(b)} for a, b in pick]}
+                continue
             uv, z = synthetic.project_points(cam, model.round_outline_points(lm, 128))
             if np.any(z <= 1.0):
                 continue
@@ -201,6 +207,21 @@ def test_cameras_five_degrees_and_five_percent_off_still_converge_by_reseeding_t
     again = bundle.solve_model_bundle(spec, mfs, initial_cameras=seeds, options=bundle.BundleOptions(reseed_rounds=0))
     if again.limb_rms_px2000 > 3.0:
         assert any("outline fit is poor" in w for w in again.warnings), again.warnings
+
+
+def test_six_cylinders_marked_by_their_straight_sides_get_axes_but_not_lengths():
+    """The two parallel sides fix each axis and (with the stated radius) its position across the view, not
+    where the cylinder ends: the length must come out not determined and its held-out check not informative."""
+    spec, dims, poses, cams, mfs = _build(7, marks_kind="sides")
+    assert all(any(k.endswith(("_side1", "_side2")) for k in mf.edges) for mf in mfs)
+    res = bundle.solve_model_bundle(spec, mfs, initial_cameras=_camera_seeds(cams))
+    assert res.limb_rms_px2000 < 1.5, res.limb_rms_px2000
+    d_err, a_err = _geometry_errors(res, poses)
+    assert a_err < 2.0, a_err  # pairwise angles between the six axes
+    assert not math.isfinite(res.sd["h"]) or res.sd["h"] > 0.25 * res.dims["h"], res.sd
+    chk = res.checks[0]
+    assert not chk["informative"] and not chk["passed"], chk
+    assert any("'h'" in w and "NOT determined" in w for w in res.warnings), res.warnings
 
 
 if __name__ == "__main__":

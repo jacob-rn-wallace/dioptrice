@@ -502,114 +502,122 @@ def _serve_project(tmpdir, set_name, spec_dict, mfs):
     return srv, t, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
-def _clicks_vs_overlay(rep, lid, mf):
-    """Largest exact distance from a marked click to the predicted outline drawn for ``lid``."""
-    runs = [np.asarray(r, dtype=float) for lb in rep["limbs"] if lb["id"] == lid for r in lb["runs"]]
-    assert runs and all(len(r) >= 3 for r in runs)
-    A = np.vstack([r[:-1] for r in runs])
-    B = np.vstack([r[1:] for r in runs])
-    E = B - A
+def _side_gap(rep, solid_id, mf, side_ids):
+    """Largest distance (px) from a marked side click to the nearer predicted side line drawn for the solid."""
+    entry = next(e for e in rep["sides"] if e["id"] == solid_id)
+    assert len(entry["segments"]) == 2, entry
+    lines = []
+    for x1, y1, x2, y2 in entry["segments"]:
+        d = np.array([x2 - x1, y2 - y1])
+        n = np.array([-d[1], d[0]]) / np.linalg.norm(d)
+        lines.append((np.array([x1, y1]), n))
+    worst = 0.0
+    for sid in side_ids:
+        if sid not in mf.edges:
+            continue
+        for c in np.asarray(mf.edges[sid].points, dtype=float):
+            worst = max(worst, min(abs(float((c - p0) @ n)) for p0, n in lines))
+    return worst
 
-    def dist(p):
-        t = np.clip(((p - A) * E).sum(axis=1) / np.maximum((E * E).sum(axis=1), 1e-12), 0.0, 1.0)
-        return float(np.min(np.linalg.norm(p - (A + t[:, None] * E), axis=1)))
 
-    return max(dist(c) for c in np.asarray(mf.edges[lid].points, dtype=float))
-
-
-def test_workbench_lists_marks_solves_and_overlays_round_solid_outlines():
-    """Cylinders and cones flow through the workbench like domes: listing, marks, solve and overlay."""
+def test_workbench_lists_marks_solves_and_overlays_round_solid_sides():
+    """Cylinders and cones are marked through their two straight sides: listing, marks, solve and overlay."""
     import test_round as rnd
     import test_tilt as tilt
 
     # --- upright cylinder (tank) and cone (roof) of one silo
-    spec, truth, mfs, n_limb = rnd._build(31)
-    assert n_limb >= 8
-    lids = {pn: model.feature_id("S", pn, model.LIMB_FEATURE) for pn in ("tank", "roof")}
+    spec, truth, mfs, n_marks = rnd._build(31, sides=True)
+    assert n_marks >= 8
+    solids = {pn: model.feature_id("S", pn, model.LIMB_FEATURE) for pn in ("tank", "roof")}
+    sides = {pn: [model.feature_id("S", pn, sf) for sf in model.SIDE_FEATURES] for pn in solids}
     with tempfile.TemporaryDirectory() as tmpdir:
         srv, t, base = _serve_project(tmpdir, "silo", rnd._spec_dict(), mfs)
         try:
             project = _get_json(base + "/api/project")
-            limbs = {lb["id"]: lb for lb in project["model"]["limbs"]}
-            assert set(limbs) == set(lids.values())
-            tank, roof = limbs[lids["tank"]], limbs[lids["roof"]]
-            assert tank["kind"] == "round" and roof["kind"] == "round"
-            assert len(tank["centre"]) == 3 and abs(np.linalg.norm(tank["up"]) - 1.0) < 1e-5
+            assert project["model"]["limbs"] == []  # no dome here: nothing for the Horizon tool
+            rs = {r["primitive"]: r for r in project["model"]["round_solids"]}
+            assert set(rs) == {"tank", "roof"}
+            tank, roof = rs["tank"], rs["roof"]
+            assert tank["side_ids"] == sides["tank"] and len(tank["centre"]) == 3
+            assert abs(np.linalg.norm(tank["up"]) - 1.0) < 1e-5
             assert tank["height"] > 0 and tank["r0"] > 0 and tank["r1"] == tank["r0"]  # a cylinder
             assert roof["r0"] > 0 and roof["r1"] == 0.0  # a full cone
-            for lid in lids.values():
-                assert lid in project["edge_ids"]
-                assert any(f[0] == lid and "OUTLINE" in f[2] for f in project["feature_sets"]["silo"]), lid
+            for pn in solids:
+                for sid in sides[pn]:
+                    assert sid in project["edge_ids"], sid  # marked with the Edge tool, as a straight edge
+                    entry = next(f for f in project["feature_sets"]["silo"] if f[0] == sid)
+                    assert "STRAIGHT SIDE" in entry[2] and "NOT the top or bottom rim" in entry[2], entry
             solved = _post_json(base + "/api/solve", {"mode": "model"})["solve"]
             assert solved["limb_rms_px2000"] is not None and solved["limb_rms_px2000"] < 3.0
-            for lid in lids.values():
-                pid = next(m.photo_id for m in mfs if lid in m.edges)
+            for pn in solids:
+                pid = next(m.photo_id for m in mfs if any(sid in m.edges for sid in sides[pn]))
                 rep = _get_json(base + f"/api/reproject?photo={pid}")
                 mf = next(m for m in mfs if m.photo_id == pid)
-                gap = _clicks_vs_overlay(rep, lid, mf)
-                assert gap < 3.0, f"predicted outline of {lid} misses marked clicks by {gap:.1f} px"
-                assert all(lb.get("closed") for lb in rep["limbs"] if lb["id"] == lid)
+                gap = _side_gap(rep, solids[pn], mf, sides[pn])
+                assert gap < 3.0, f"predicted sides of {pn} miss the marked clicks by {gap:.1f} px"
+                assert rep["limbs"] == []  # and no whole outline is drawn
         finally:
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
 
-    # --- a tilted cylinder: the axis in the payload follows the rotation
-    spec_t, truth_t, mfs_t, n_t = tilt._build(41, 25.0)
+    # --- a tilted cylinder: the axis in the payload follows the rotation; marks survive a save
+    spec_t, truth_t, mfs_t, n_t = tilt._build(41, 25.0, sides=True)
     d = tilt._spec_dict()
     d["angles"]["tilt"]["guess"] = 25.0
-    lid_t = model.feature_id("A", "arm", model.LIMB_FEATURE)
+    solid_t = model.feature_id("A", "arm", model.LIMB_FEATURE)
+    side_t = [model.feature_id("A", "arm", sf) for sf in model.SIDE_FEATURES]
     with tempfile.TemporaryDirectory() as tmpdir:
         srv, t, base = _serve_project(tmpdir, "arm", d, mfs_t)
         try:
             project = _get_json(base + "/api/project")
-            arm = next(lb for lb in project["model"]["limbs"] if lb["id"] == lid_t)
-            up = np.asarray(arm["up"])
-            assert abs(math.degrees(math.acos(up[1])) - 25.0) < 0.01, up  # tilted 25 degrees off vertical
-            # marks saved through the endpoint load again, with the outline kept as an edge-kind entry
-            pid = next(m.photo_id for m in mfs_t if lid_t in m.edges)
+            arm = next(r for r in project["model"]["round_solids"] if r["id"] == solid_t)
+            assert abs(math.degrees(math.acos(np.asarray(arm["up"])[1])) - 25.0) < 0.01, arm["up"]  # tilted 25 degrees
+            pid = next(m.photo_id for m in mfs_t if any(sid in m.edges for sid in side_t))
             mf = next(m for m in mfs_t if m.photo_id == pid)
             path = Path(tmpdir) / "proj" / "arm-marks" / f"arm-marks-{pid}.json"
             out = _post_json(base + "/api/marks", {"photo": pid, "set": "arm", "data": {**json.loads(path.read_text()), "tool": "dioptrice_marker v1"}})
-            reloaded = marks.load_mark_file(
-                json.loads((Path(tmpdir) / "proj" / out["saved"]).read_text()), photo_id=pid, feature_set="arm"
-            )
-            assert lid_t in reloaded.edges and len(reloaded.edges[lid_t].points) >= 5
+            reloaded = marks.load_mark_file(json.loads((Path(tmpdir) / "proj" / out["saved"]).read_text()), photo_id=pid, feature_set="arm")
+            assert any(sid in reloaded.edges and len(reloaded.edges[sid].points) >= 2 for sid in side_t)
             solved = _post_json(base + "/api/solve", {"mode": "model"})["solve"]
-            assert solved["limb_rms_px2000"] is not None and solved["limb_rms_px2000"] < 3.0
             assert abs(solved["dims"]["tilt"] - 25.0) < 1.5, solved["dims"]["tilt"]
             rep = _get_json(base + f"/api/reproject?photo={pid}")
-            assert _clicks_vs_overlay(rep, lid_t, mf) < 3.0
+            assert _side_gap(rep, solid_t, mf, side_t) < 3.0
         finally:
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
 
 
-_LIMB_TOOL_JS = """<pre id="hzout">PENDING</pre><script>
+_SIDE_TOOL_JS = """<pre id="hzout">PENDING</pre><script>
 (async () => { const sleep = ms => new Promise(r => setTimeout(r, ms)); const out = {};
  try {
   for (let i = 0; i < 200 && !(window.APP && APP.project && APP.viewers && APP.viewers[0].photo && APP.project.model); i++) await sleep(50);
   await sleep(300);
-  out.kinds = (APP.project.model.limbs || []).map(l => l.kind + ':' + l.id);
+  out.round = (APP.project.model.round_solids || []).map(r => r.id);
+  out.limbs = (APP.project.model.limbs || []).length;
+  // the Horizon tool is for domes: with none it says so and starts nothing
   document.getElementById('t-limb').click();
-  out.tool = APP.tool;
-  for (let k = 0; k < 6; k++) handleLimbClick(0, 8 + k * 9, 14 + k * 4);
-  out.pending = APP.viewers[0].pendingLimb && APP.viewers[0].pendingLimb.fid;
-  out.nPending = APP.viewers[0].pendingLimb && APP.viewers[0].pendingLimb.points.length;
-  cancelLimb(0, true); out.afterBackspace = APP.viewers[0].pendingLimb.points.length;  // Backspace removes the last click
-  handleLimbClick(0, 60, 40);
-  await finishLimb(0);                                                                   // Enter finishes and saves
+  handleLimbClick(0, 10, 10);
+  out.horizonStatus = document.getElementById('status') ? document.getElementById('status').textContent : '';
+  out.pendingLimb = !!APP.viewers[0].pendingLimb;
+  // the Edge tool marks the two straight sides: two clicks each
+  document.getElementById('t-edge').click();
+  const ids = APP.project.model.round_solids[0].side_ids;
+  out.sideIds = ids; out.edgeFlag = ids.map(id => isEdgeFeature(id));
+  APP.activeFeature = ids[0];
+  await handleImageClick(0, 0, 0, 20, 12); await handleImageClick(0, 0, 0, 24, 52);
+  APP.activeFeature = ids[1];
+  await handleImageClick(0, 0, 0, 60, 14); await handleImageClick(0, 0, 0, 63, 50);
   const m = getMarksObj(APP.viewers[0].photo, APP.activeSet);
-  out.saved = Object.fromEntries(Object.entries(m.edges).map(([k, e]) => [k, e.points.length]));
+  out.saved = Object.fromEntries(ids.map(id => [id, m.edges[id] ? m.edges[id].points.length : 0]));
   out.photo = APP.viewers[0].photo; out.set = APP.activeSet;
-  out.listed = (APP.project.feature_sets[APP.activeSet] || []).filter(f => f[0].endsWith('_limb')).map(f => f[0]);
  } catch (e) { out.exception = String(e && e.stack || e); }
  document.getElementById('hzout').textContent = 'JSON' + JSON.stringify(out);
 })();</script>"""
 
 
-def test_workbench_outline_tool_accepts_round_solids_in_a_real_browser():
+def test_workbench_edge_tool_marks_the_two_sides_of_a_round_solid_in_a_real_browser():
     import html as _html
     import shutil
     import subprocess
@@ -620,9 +628,9 @@ def test_workbench_outline_tool_accepts_round_solids_in_a_real_browser():
     chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
     if chrome is None:
         return  # no browser available: skipped
-    spec, truth, mfs, _ = rnd._build(31, with_limbs=False)  # no outline marks yet: the tool starts from none
+    spec, truth, mfs, _ = rnd._build(31, with_limbs=False)  # no side marks yet
     original = ui_server._render_workbench_html
-    ui_server._render_workbench_html = lambda cfg: original(cfg).replace(b"</body>", _LIMB_TOOL_JS.encode() + b"</body>")
+    ui_server._render_workbench_html = lambda cfg: original(cfg).replace(b"</body>", _SIDE_TOOL_JS.encode() + b"</body>")
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             srv, t, base = _serve_project(tmpdir, "silo", rnd._spec_dict(), mfs)
@@ -636,17 +644,13 @@ def test_workbench_outline_tool_accepts_round_solids_in_a_real_browser():
                 start = dom.index(marker) + len(marker)
                 res = json.loads(_html.unescape(dom[start : dom.index("</pre>", start)]))
                 assert "exception" not in res, res
-                lids = {model.feature_id("S", pn, model.LIMB_FEATURE) for pn in ("tank", "roof")}
-                assert {k.split(":", 1)[1] for k in res["kinds"] if k.startswith("round:")} == lids, res["kinds"]
-                assert res["tool"] == "limb" and res["pending"] in lids, res
-                assert res["nPending"] == 6 and res["afterBackspace"] == 5, res
-                # Enter saved the outline as an edge-kind entry with 6 points, and the file loads again
-                fid = res["pending"]
-                assert res["saved"][fid] == 6, res
-                assert res["listed"] and set(res["listed"]) == lids, res
+                assert len(res["round"]) == 2 and res["limbs"] == 0, res
+                assert res["pendingLimb"] is False, res  # the Horizon tool does not start on a cylinder
+                assert all(res["edgeFlag"]), res  # the side ids are straight-edge features
+                assert list(res["saved"].values()) == [2, 2], res  # two clicks each, saved
                 f = Path(tmpdir) / "proj" / "silo-marks" / f"silo-marks-{res['photo']}.json"
                 again = marks.load_mark_file(json.loads(f.read_text()), photo_id=res["photo"], feature_set="silo")
-                assert len(again.edges[fid].points) == 6
+                assert all(sid in again.edges and len(again.edges[sid].points) == 2 for sid in res["sideIds"])
             finally:
                 srv.shutdown()
                 srv.server_close()

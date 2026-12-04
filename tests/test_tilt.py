@@ -39,7 +39,7 @@ def _spec_dict(*, known_bw: bool = False) -> dict:
     }
 
 
-def _build(seed: int, tilt: float, n_cameras: int = 6, noise_px: float = 0.8, spec_extra: dict | None = None):
+def _build(seed: int, tilt: float, n_cameras: int = 6, noise_px: float = 0.8, spec_extra: dict | None = None, sides: bool = False):
     spec = model.load_model_spec({**_spec_dict(), **(spec_extra or {})})
     truth = {**spec.initial_dims(), **TRUTH, "tilt": tilt}
     ed = {model.feature_id("A", pn, ek): seg for (pn, ek), seg in model.model_edges(spec, truth).items()}
@@ -52,6 +52,14 @@ def _build(seed: int, tilt: float, n_cameras: int = 6, noise_px: float = 0.8, sp
     n_limb = 0
     for pn, limb in model.model_round_limbs(spec, truth).items():
         for cam in cams:
+            if sides:  # the two straight sides, not the end rims
+                for sf, pick in zip(model.SIDE_FEATURES, synthetic.round_side_clicks(
+                        cam, limb, rng, noise_px, synthetic.scene_triangles(spec, truth, exclude=(pn[0],)))):
+                    if pick is not None:
+                        obs[cam.name]["edges"][model.feature_id("A", pn[0], sf)] = {
+                            "visible": True, "pending": False, "points": [{"x": float(a), "y": float(b)} for a, b in pick]}
+                        n_limb += 1
+                continue
             uv, z = synthetic.project_points(cam, model.round_outline_points(limb, 128))
             if np.any(z <= 1.0):
                 continue
@@ -225,6 +233,18 @@ def test_rotation_angles_and_known_sizes_survive_the_json_round_trip():
     assert again.primitives["arm"].place.rotated_bbox
     f1, f2 = model.primitive_frames(spec, {**spec.initial_dims(), "tilt": 17.0}), model.primitive_frames(again, {**again.initial_dims(), "tilt": 17.0})
     assert np.allclose(f1["arm"][0], f2["arm"][0]) and np.allclose(f1["arm"][1], f2["arm"][1])
+
+
+def test_tilt_and_radius_come_from_straight_sides_but_a_free_end_length_does_not():
+    """Two parallel sides say nothing about where a free cylinder ends: its length must be reported as not determined."""
+    for tilt in (0.0, 25.0):
+        spec, truth, mfs, n_marks = _build(41, tilt, sides=True)
+        assert n_marks >= 6
+        res = bundle.solve_model_bundle(spec, mfs, fix_instance_poses=True)
+        assert not _tilt_problems(res, truth) and res.sd["tilt"] < 2.0, (tilt, res.dims["tilt"], res.sd["tilt"])
+        assert not synthetic.calibration_problems(res, truth, ["bw", "bd", "bh"]), tilt
+        assert not math.isfinite(res.sd["ch"]) or res.sd["ch"] > 0.25 * res.dims["ch"], res.sd  # flagged, not claimed
+        assert any("'ch'" in w and "NOT determined" in w for w in res.warnings), res.warnings
 
 
 if __name__ == "__main__":

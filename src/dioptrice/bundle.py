@@ -431,22 +431,68 @@ def _collect_limb_obs(
     limb_lookup: Mapping[str, tuple[str, str]],
     *,
     qualify_ids: bool = False,
-) -> dict[str, dict[str, np.ndarray]]:
-    """Gather dome horizon marks per photograph.
+    side_lookup: Mapping[str, tuple[str, str]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Gather dome horizon and round-solid marks per photograph, keyed by the ``..._limb`` feature id.
 
-    A horizon is stored as an edge-kind mark (``points`` list of 3 or more
-    clicks) whose id is the dome's ``<INSTANCE>_<PRIMITIVE>_limb`` feature id.
-    Unlike straight edges, all clicked points are kept (not line-fitted).
+    A dome horizon is an edge-kind mark (``points``: 3 or more clicks) with the dome's
+    ``<INSTANCE>_<PRIMITIVE>_limb`` id; all clicks are kept (not line-fitted) and the value is an array.
+    A cylinder or cone is seen through its two straight silhouette sides, two edge marks with the ids
+    ``<INSTANCE>_<PRIMITIVE>_side1`` and ``_side2`` (``side_lookup``; each 2 or more clicks, in either
+    order), and may also carry an older whole-outline ``_limb`` mark; the value is then a ``RoundMarks``.
     """
-    out: dict[str, dict[str, np.ndarray]] = {}
+    side_lookup = side_lookup or {}
+    round_keys = {model.feature_id(i, p, model.LIMB_FEATURE) for (i, p) in side_lookup.values()}
+    out: dict[str, dict[str, Any]] = {}
     for mf in mark_files:
         if mf.photo_id in skip_photos:
             continue
         for eid, em in mf.edges.items():
             key = marks.scoped_feature_id(mf.feature_set, eid) if qualify_ids else eid
-            if key in limb_lookup:
-                out.setdefault(mf.photo_id, {})[key] = np.asarray(em.points, dtype=float)
+            pts = np.asarray(em.points, dtype=float)
+            if key in side_lookup:
+                if len(pts) >= 2:
+                    ins, pn = side_lookup[key]
+                    lk = model.feature_id(ins, pn, model.LIMB_FEATURE)
+                    rm = out.setdefault(mf.photo_id, {}).setdefault(lk, RoundMarks())
+                    if not isinstance(rm, RoundMarks):
+                        rm = out[mf.photo_id][lk] = RoundMarks(outline=rm)
+                    rm.sides.append(pts)
+            elif key in limb_lookup:
+                if key in round_keys:
+                    rm = out.setdefault(mf.photo_id, {}).setdefault(key, RoundMarks())
+                    if not isinstance(rm, RoundMarks):
+                        rm = out[mf.photo_id][key] = RoundMarks(outline=rm)
+                    rm.outline = pts
+                else:
+                    out.setdefault(mf.photo_id, {})[key] = pts
     return out
+
+
+def _undistort_mark(mark: Any, cam_vec: np.ndarray, w: int, h: int) -> Any:
+    if isinstance(mark, RoundMarks):
+        return RoundMarks(
+            sides=[undistort_px(a, cam_vec, w, h) for a in mark.sides],
+            outline=None if mark.outline is None else undistort_px(mark.outline, cam_vec, w, h),
+        )
+    return undistort_px(np.asarray(mark, dtype=float).reshape(-1, 2), cam_vec, w, h)
+
+
+def _mark_points(mark: Any) -> np.ndarray:
+    return mark.points() if isinstance(mark, RoundMarks) else np.asarray(mark, dtype=float)
+
+
+def _mark_usable(mark: Any) -> bool:
+    return mark.usable() if isinstance(mark, RoundMarks) else len(mark) >= 3
+
+
+def _mark_rows(mark: Any) -> int:
+    """Residual rows a mark contributes: 2 per click of a straight side, 1 per click of an outline."""
+    if isinstance(mark, RoundMarks):
+        return 2 * sum(len(a) for a in mark.sides if len(a) >= 2) + (
+            len(mark.outline) if mark.outline is not None and len(mark.outline) >= 3 else 0
+        )
+    return len(mark)
 
 
 def _collect_edge_polys(
@@ -548,6 +594,148 @@ def round_limb_residuals(
     dist = np.linalg.norm(pts[:, None, :] - (A[None] + tpar[..., None] * E[None]), axis=2).min(axis=1)
     inside = np.all(hull.equations[:, :2] @ pts.T + hull.equations[:, 2:3] <= 0.0, axis=0)
     return np.where(inside, -dist, dist)
+
+
+@dataclass
+class RoundMarks:
+    """Marks on one round solid (cylinder or cone) in one photograph.
+
+    ``sides``: up to two straight edge marks (each (n, 2) clicks, n >= 2): the straight sides seen
+    at the solid's left and right edge, in either order. ``outline``: an older whole-silhouette mark
+    (3 or more clicks around the hull of the two end circles), still accepted.
+    """
+
+    sides: list[np.ndarray] = field(default_factory=list)
+    outline: np.ndarray | None = None
+
+    def points(self) -> np.ndarray:
+        parts = list(self.sides) + ([self.outline] if self.outline is not None else [])
+        return np.vstack(parts) if parts else np.zeros((0, 2))
+
+    def usable(self) -> bool:
+        return any(len(a) >= 2 for a in self.sides) or (self.outline is not None and len(self.outline) >= 3)
+
+
+def _round_side_geometry(
+    R: np.ndarray, t: np.ndarray, limb: Mapping[str, Any]
+) -> list[tuple[np.ndarray, np.ndarray]] | None:
+    """Camera-frame ``(plane normal, contact points (2, 3))`` of the two silhouette generators, or ``None``.
+
+    A silhouette generator is the line where a plane through the camera centre touches the surface.
+    For a body of revolution about ``up`` with radius ``r0 + s z`` (``z`` along the axis from the bottom
+    circle, slope ``s = (r1 - r0) / height``), a tangent plane at azimuth ``phi`` has outward normal
+    ``(rho - s up) / sqrt(1 + s^2)`` and passes through the camera when ``rho . d_perp = r0 + s z_c``
+    (``d`` the camera centre relative to the bottom centre): two azimuths. The contact points are the
+    generator's bottom and top ends. Exact for a cylinder, cone and frustum.
+    """
+    c0 = np.asarray(R, dtype=float) @ np.asarray(limb["centre"], dtype=float) + np.asarray(t, dtype=float)
+    u = np.asarray(R, dtype=float) @ np.asarray(limb["up"], dtype=float)
+    h, r0, r1 = float(limb["height"]), float(limb["r0"]), float(limb["r1"])
+    A_b = c0 - 0.5 * h * u
+    d = -A_b  # camera centre relative to the bottom centre
+    z_c = float(u @ d)
+    dp = d - z_c * u
+    D = float(np.linalg.norm(dp))
+    s_slope = (r1 - r0) / h
+    if D <= 1e-9:
+        return None
+    rhs = (r0 + s_slope * z_c) / D
+    if not (-1.0 < rhs < 1.0):
+        return None
+    e1 = dp / D
+    e2 = np.cross(u, e1)
+    out = []
+    for sign in (1.0, -1.0):
+        phi = sign * math.acos(rhs)
+        rho = math.cos(phi) * e1 + math.sin(phi) * e2
+        n = (rho - s_slope * u) / math.sqrt(1.0 + s_slope * s_slope)
+        P = np.array([A_b + r0 * rho, A_b + h * u + r1 * rho])
+        if np.any(P[:, 2] <= 1e-6):
+            return None
+        out.append((n, P))
+    return out
+
+
+def round_side_lines(
+    R: np.ndarray, t: np.ndarray, f_px: float, cx: float, cy: float, limb: Mapping[str, Any]
+) -> list[tuple[np.ndarray, np.ndarray]] | None:
+    """The two silhouette sides of a cylinder, cone or frustum as image lines, or ``None``.
+
+    See ``_round_side_geometry``. Each side is ``(line, ends)``: ``line`` = ``(a, b, c)`` with
+    ``a (x - cx) + b (y - cy) + c = 0`` normalised so ``hypot(a, b) = 1`` (signed pixel distance), and
+    ``ends`` the projected bottom and top contact points (2, 2). ``None`` when the camera is inside the
+    body's reach or a contact point is behind the camera.
+    """
+    geo = _round_side_geometry(R, t, limb)
+    if geo is None:
+        return None
+    out = []
+    for n, P in geo:
+        hxy = math.hypot(float(n[0]), float(n[1]))
+        if hxy < 1e-12:
+            return None
+        line = np.array([n[0], n[1], n[2] * f_px]) / hxy
+        ends = np.column_stack([f_px * P[:, 0] / P[:, 2] + cx, f_px * P[:, 1] / P[:, 2] + cy])
+        out.append((line, ends))
+    return out
+
+
+def round_side_residuals(
+    R: np.ndarray, t: np.ndarray, f_px: float, cx: float, cy: float, limb: Mapping[str, Any],
+    sides: Sequence[np.ndarray], margin_px: float = 3.0, with_extent: bool = True,
+) -> np.ndarray:
+    """Residuals (pixels) of marked straight sides against a round solid's two predicted sides.
+
+    Each marked side is assigned to the nearer predicted side (the left/right order of the two marks is
+    free: the assignment with the lower total squared distance wins). A click gives two residuals: its
+    signed perpendicular distance to the assigned line, and how far it lies beyond the predicted
+    side's ends (past ``margin_px``; a visible side cannot extend beyond the solid). The ends add no
+    other information: the length of a cylinder is NOT determined by straight sides alone, only
+    bounded from below by how far the clicks reach. Returns twice as many residuals as clicks (or one
+    per click with ``with_extent=False``, the pure line distances used for reporting).
+    """
+    sides = [np.asarray(a, dtype=float).reshape(-1, 2) for a in sides if len(a) >= 2]
+    n_rows = (2 if with_extent else 1) * sum(len(a) for a in sides)
+    pred = round_side_lines(R, t, f_px, cx, cy, limb)
+    if pred is None:
+        return np.full(n_rows, 1e3)
+
+    def dist(pts: np.ndarray, j: int) -> np.ndarray:
+        line = pred[j][0]
+        return line[0] * (pts[:, 0] - cx) + line[1] * (pts[:, 1] - cy) + line[2]
+
+    if len(sides) == 2:
+        c_same = float(np.sum(dist(sides[0], 0) ** 2) + np.sum(dist(sides[1], 1) ** 2))
+        c_swap = float(np.sum(dist(sides[0], 1) ** 2) + np.sum(dist(sides[1], 0) ** 2))
+        assign = [0, 1] if c_same <= c_swap else [1, 0]
+    else:
+        assign = [int(np.argmin([np.sum(dist(a, j) ** 2) for j in (0, 1)])) for a in sides]
+    out: list[np.ndarray] = []
+    for pts, j in zip(sides, assign):
+        a, b = pred[j][1]
+        seg = b - a
+        L = float(np.linalg.norm(seg))
+        along = ((pts - a) @ seg) / max(L, 1e-9)  # position along the predicted side, px from its bottom end
+        beyond = np.maximum(np.maximum(-along, along - L) - margin_px, 0.0)
+        out.append(dist(pts, j))
+        if with_extent:
+            out.append(beyond)
+    return np.concatenate(out) if out else np.zeros(0)
+
+
+def round_marks_residuals(
+    R: np.ndarray, t: np.ndarray, f_px: float, cx: float, cy: float, limb: Mapping[str, Any],
+    mark: "RoundMarks | np.ndarray", n: int = 128, with_extent: bool = True,
+) -> np.ndarray:
+    """All residuals (pixels) of the marks on one round solid: its straight sides, then any whole outline."""
+    if not isinstance(mark, RoundMarks):
+        return round_limb_residuals(R, t, f_px, cx, cy, limb, np.asarray(mark, dtype=float), n=n)
+    parts = []
+    if any(len(a) >= 2 for a in mark.sides):
+        parts.append(round_side_residuals(R, t, f_px, cx, cy, limb, mark.sides, with_extent=with_extent))
+    if mark.outline is not None and len(mark.outline) >= 3:
+        parts.append(round_limb_residuals(R, t, f_px, cx, cy, limb, mark.outline, n=n))
+    return np.concatenate(parts) if parts else np.zeros(0)
 
 
 def _seed_reference_cameras(
@@ -1151,12 +1339,12 @@ def seed_round_instance_poses(
     from scipy.spatial.transform import Rotation
 
     rng_seed = np.random.SeedSequence(seed)
-    marks_of: dict[str, list[tuple[str, str, np.ndarray]]] = {}
+    marks_of: dict[str, list[tuple[str, str, Any]]] = {}
     for pid, per in limb_obs.items():
-        for lid, pts in per.items():
+        for lid, mk_ in per.items():
             ins, pn = limb_lookup[lid]
-            if len(pts) >= 3 and ins in instances and pid in cam_vecs:
-                marks_of.setdefault(ins, []).append((pid, pn, np.asarray(pts, dtype=float)))
+            if _mark_usable(mk_) and ins in instances and pid in cam_vecs:
+                marks_of.setdefault(ins, []).append((pid, pn, mk_))
     out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     loc = model.model_round_limbs(spec, dims)
     for k, ins in enumerate(instances):
@@ -1169,7 +1357,7 @@ def seed_round_instance_poses(
         # a ray through the mean click of each photograph, intersected
         rays_cam, rays_px, rays_sz = [], [], []
         for pid in pids:
-            allpts = np.vstack([m[2] for m in mk if m[0] == pid])
+            allpts = np.vstack([_mark_points(m[2]) for m in mk if m[0] == pid])
             rays_cam.append(cam_vecs[pid])
             rays_px.append(tuple(allpts.mean(axis=0)))
             rays_sz.append(sizes[pid])
@@ -1190,7 +1378,7 @@ def seed_round_instance_poses(
             for pn, pts, R_c, t_c, f, cx, cy, sc in geo:
                 lm = loc[(pn, model.LIMB_FEATURE)]  # the instance pose turns the model frame's limb
                 lw = dict(lm, centre=R_i @ lm["centre"] + x[3:6], up=R_i @ lm["up"])
-                parts.append(round_limb_residuals(R_c, t_c, f, cx, cy, lw, pts, n=48) * sc)
+                parts.append(round_marks_residuals(R_c, t_c, f, cx, cy, lw, pts, n=48) * sc)
             return np.concatenate(parts)
 
         rots = Rotation.random(n_starts, random_state=np.random.default_rng(rng_seed.spawn(1)[0]))
@@ -1240,9 +1428,9 @@ def instance_outline_rms(
             lm = model.model_round_limbs(spec, dims, pose=poses[ins]).get(key)
             if lm is None:
                 continue
-            r = round_limb_residuals(
+            r = round_marks_residuals(
                 cam.R, cam.t, cam.f_px, cam.width / 2.0 + cam.pp_offset[0], cam.height / 2.0 + cam.pp_offset[1],
-                lm, np.asarray(pts, dtype=float),
+                lm, pts, with_extent=False,
             ) * sc
             acc.setdefault(ins, []).extend(r.tolist())
     return {k: float(math.sqrt(float(np.mean(np.square(v))))) for k, v in acc.items()}
@@ -1513,6 +1701,14 @@ def facade_initial_estimate(
     return cam_vecs, dims_fit
 
 
+def _side_lookup(spec: ModelSpec) -> dict[str, tuple[str, str]]:
+    """Feature ids of the straight-side marks of every cylinder and cone instance."""
+    round_pns = {pn for (pn, _) in model.model_round_limbs(spec, spec.initial_dims())}
+    return {
+        model.feature_id(ins, pn, sf): (ins, pn) for ins in spec.instances for pn in sorted(round_pns) for sf in model.SIDE_FEATURES
+    }
+
+
 def _limb_lookup(spec: ModelSpec) -> dict[str, tuple[str, str]]:
     d0 = spec.initial_dims()
     round_pns = {pn for (pn, _) in model.model_round_limbs(spec, d0)}
@@ -1553,7 +1749,7 @@ def solve_model_bundle(
     if opts.reseed_rounds <= 0 or fix_instance_poses or len(spec.instances) < 2 or not limb_lookup:
         return res
     sizes, pts_obs, edge_obs, _ = _group_mark_files(mark_files, skip, qualify_ids=opts.qualify_ids)
-    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids)
+    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids, side_lookup=_side_lookup(spec))
     if not limb_obs or reference is not None or _match_model_edges(spec, edge_obs) or _match_model_points(spec, pts_obs):
         return res
     reseeded: list[str] = []
@@ -1623,7 +1819,7 @@ def _solve_model_bundle_once(
         for ins in spec.instances
         for pn in sorted({k[0] for k in model.model_limbs(spec, _d0)} | round_pns)
     }
-    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids)
+    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids, side_lookup=_side_lookup(spec))
     solve_notes: list[str] = []
 
     if opts.staged_lengths and limb_obs and not edge_map and not point_map and not active_ref and spec.free_symbols():
@@ -1773,7 +1969,7 @@ def _solve_model_bundle_once(
         if (ndist and opts.distortion_straightness) else {}
     )
     mod_poly: dict[int, np.ndarray] = {}  # edge-term index -> all clicked points (3 or more)
-    mod_limb_terms: list[tuple[int, str, str, np.ndarray]] = []
+    mod_limb_terms: list[tuple[int, str, str, Any]] = []  # Any: an (n, 2) array or a RoundMarks
     limb_warnings: list[str] = []
 
     for pid in posed:
@@ -1791,25 +1987,26 @@ def _solve_model_bundle_once(
                     mod_poly[len(mod_edge_terms)] = poly_obs[pid][eid]
                 mod_edge_terms.append((ci, ins, pn, ek, seg))
         for lid, lpts in sorted(limb_obs.get(pid, {}).items()):
-            if len(lpts) >= 3:
+            if _mark_usable(lpts):
                 ins, pn = limb_lookup[lid]
                 mod_limb_terms.append((ci, ins, pn, lpts))
             else:
                 limb_warnings.append(
-                    f"Horizon {lid!r} in photograph {pid!r} has {len(lpts)} point(s); "
-                    "at least 3 (5 or more advised) are needed, so it was ignored."
+                    f"Outline/horizon {lid!r} in photograph {pid!r} has {len(_mark_points(lpts))} point(s); "
+                    "a horizon or outline needs at least 3 (5 or more advised), a straight side at least 2, "
+                    "so it was ignored."
                 )
 
     if not (mod_pt_terms or mod_edge_terms or mod_limb_terms):
         raise BundleError("No model point, edge or horizon observations matched spec")
-    n_limb_rows = sum(len(t[3]) for t in mod_limb_terms)
+    n_limb_rows = sum(_mark_rows(t[3]) for t in mod_limb_terms)
     n_marks = np.zeros(len(posed), dtype=int)  # marks per camera: points, edges and horizon clicks
     for t in ref_pt_terms:
         n_marks[t[0]] += 1
     for t in mod_pt_terms + mod_edge_terms:
         n_marks[t[0]] += 1
     for t in mod_limb_terms:
-        n_marks[t[0]] += len(t[3])
+        n_marks[t[0]] += len(_mark_points(t[3]))
     k_rep = _k_groups(posed, by_photo, opts)
     k_own = (k_rep == np.arange(len(posed))).astype(float)  # one prior per shared k, on its first camera
 
@@ -1903,7 +2100,7 @@ def _solve_model_bundle_once(
                 if not kd:
                     return pts
                 w_, h_ = posed_sizes[ci]
-                return undistort_px(np.asarray(pts, dtype=float).reshape(-1, 2), C[ci], w_, h_)
+                return _undistort_mark(pts, C[ci], w_, h_)
 
             out: list[float] = []
             # Reference point residuals
@@ -1962,7 +2159,7 @@ def _solve_model_bundle_once(
                         lw = dict(lm, centre=R_i @ lm["centre"] + t_i, up=R_i @ lm["up"])
                         out.extend(
                             (
-                                round_limb_residuals(
+                                round_marks_residuals(
                                     R_cams[ci], t_cams[ci], f_cams[ci], cx_cams[ci], cy_cams[ci], lw,
                                     und_pts(ci, lpts),
                                 )
@@ -2032,7 +2229,7 @@ def _solve_model_bundle_once(
                 _add_k_cols(S, slice(row, row + 2), ci, k_rep, fc_map, nD + 6 * nI, cp)
             row += 2
         for ci, ins, _, lpts in mod_limb_terms:
-            n_l = len(lpts)
+            n_l = _mark_rows(lpts)
             if nD:
                 S[row : row + n_l, :nD] = 1
             if ins in inst_idx:
@@ -2271,15 +2468,15 @@ def _solve_model_bundle_once(
         for ci, ins, pn, lpts in mod_limb_terms:
             R_i, t_i = final_poses[ins]
             if ndist:
-                lpts = undistort_px(np.asarray(lpts, dtype=float).reshape(-1, 2), C0[ci], *posed_sizes[ci])
+                lpts = _undistort_mark(lpts, C0[ci], *posed_sizes[ci])
             if pn in round_pns:
                 lm = round_final[(pn, model.LIMB_FEATURE)]
                 lw = dict(lm, centre=R_i @ lm["centre"] + t_i, up=R_i @ lm["up"])
                 Rc, tc = cv2.Rodrigues(C0[ci, :3])[0], C0[ci, 3:6]
-                rr = round_limb_residuals(
+                rr = round_marks_residuals(
                     Rc, tc, math.exp(float(C0[ci, 6])),
                     posed_sizes[ci][0] / 2.0 + float(C0[ci, 7]),
-                    posed_sizes[ci][1] / 2.0 + float(C0[ci, 8]), lw, lpts,
+                    posed_sizes[ci][1] / 2.0 + float(C0[ci, 8]), lw, lpts, with_extent=False,
                 ) * sc2000[ci]
                 limb_err2.extend((rr * rr).tolist())
                 per_cam_err2[ci].extend((rr * rr).tolist())

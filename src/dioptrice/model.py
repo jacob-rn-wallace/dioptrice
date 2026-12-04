@@ -241,6 +241,9 @@ _PARAM_KINDS: dict[str, tuple[str, ...]] = {
 _UPRIGHT_CYLINDER_PARAMS = ("radius", "height")  # a cylinder given ``params`` stands on its -y face
 _BOUNDS = ("MIN", "CTR", "MAX")
 LIMB_FEATURE = "limb"
+# A cylinder or cone is observed by its two straight silhouette sides (the edges seen at its left and
+# right, not the end rims): two edge marks per photograph, in either order.
+SIDE_FEATURES = ("side1", "side2")
 
 # Named vertices (local frame) and edges (vertex index pairs) of the faceted
 # kinds. Edge keys are ``e<k>`` with k the position in the edge table.
@@ -1092,6 +1095,13 @@ def feature_label(spec: ModelSpec, instance: str, prim_name: str, feat: str) -> 
         return pair[1] if sign == "+" else pair[0]
 
     kind = spec.primitives[prim_name].kind
+    if feat in SIDE_FEATURES and kind in ("cylinder", "cone"):
+        return (
+            f"{instance} {prim_name}: ONE STRAIGHT SIDE of the {kind}: the straight edge you see at its left "
+            "or right edge, from end to end, NOT the top or bottom rim and not painted lines. Click 2 or more "
+            "points along it. Mark the other side as the other one (either order is fine); leave a side "
+            "unmarked if it is hidden"
+        )
     if feat == LIMB_FEATURE and kind in ("cylinder", "cone"):
         return (
             f"{instance} {prim_name}: the OUTLINE of the {kind}: click 5 or more points along "
