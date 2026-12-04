@@ -69,7 +69,9 @@ def test_scaled_sizes_and_unsupported_projects_are_reported():
     symbols = {"a": {"value": 1.0, "isConst": True}}
     base = {"ground_plane": block("ground_plane", "ground_plane", None, {})}
     cases = {
-        "Twirl": {**base, "m": block("m", "box", "ground_plane", {"x": "a", "y": "a", "z": "a"}, twirl=True)},
+        "Twirl is supported": {**base, "m": block("m", "bay", "ground_plane", {}, twirl=True)},
+        "Free rotations": {**base, "m": {**block("m", "box", "ground_plane", {"x": "a", "y": "a", "z": "a"}),
+                                         "relation": {**block("m", "box", "ground_plane", {})["relation"], "axisAligned": False}}},
         "type": {**base, "m": block("m", "torus", "ground_plane", {})},
         "unknown symbol": {**base, "m": block("m", "box", "ground_plane", {"x": "a", "y": "a", "z": "nope"})},
     }
@@ -80,6 +82,12 @@ def test_scaled_sizes_and_unsupported_projects_are_reported():
             assert needle.lower() in str(exc).lower(), str(exc)
         else:
             raise AssertionError(f"{needle}: expected BridgeError")
+    # a single-axis twirl on a box is accepted: an angle symbol and a rotated-bbox placement
+    ok = {**base, "m": block("m", "box", "ground_plane", {"x": "a", "y": "a", "z": "a"}, twirl=True)}
+    ok["m"]["relation"]["twirl"].update({"axis": "Z", "angle": 20.0, "isConst": False})
+    spec2 = sb.build_spec(symbols, ok, [])
+    assert spec2.free_angles() == ["m_twirl"] and spec2.primitives["m"].rotate.axis == "z"
+    assert spec2.primitives["m"].place.rotated_bbox and spec2.angles["m_twirl"].guess == 20.0
 
 
 def test_endpoint_rejects_bad_payloads_with_a_reason():
@@ -272,6 +280,29 @@ def test_studio_distortion_selector_sends_the_mode_and_applies_k1():
     assert res["payloadDist"] == "k1" and res["payloadMin"] == 4, res
     assert all(isinstance(k, (int, float)) for k in res["k1s"]), res  # solved k1 written to every posed camera
     assert res["tableHasK1"], "the camera table shows k1"
+
+
+_TWIRL_UI_TEST = _BUTTON_TEST.replace(
+    "const truth = JSON.parse(JSON.stringify(State.symbols));",
+    "const truth = JSON.parse(JSON.stringify(State.symbols));"
+    " State.blocks.west_wing.relation.twirl = { enabled: true, axis: 'Y', angle: 20, isConst: false };"
+    " solveModelHierarchy(); populateDefaultCorrespondences(); populateDefaultHorizons();"
+    " State.blocks.west_wing.relation.twirl.angle = 5;",
+).replace(
+    "out.undo = State.undoStack.length;",
+    "out.undo = State.undoStack.length; out.twirl = State.blocks.west_wing.relation.twirl.angle;"
+    " out.angRow = document.getElementById('backend-report').textContent.includes('west_wing twirl Y');"
+    " out.angStatus = rep.angles && rep.angles.west_wing && rep.angles.west_wing.status;",
+)
+
+
+def test_studio_applies_and_shows_the_solved_twirl_angle():
+    res = _run_button_page(_TWIRL_UI_TEST)
+    if res is None:
+        return  # no browser available: skipped
+    assert res.get("got") and "exception" not in res, res
+    assert abs(res["twirl"] - 20.0) < 0.5 and res["angStatus"] == "determined", res  # written to the block
+    assert res["angRow"], "the report lists the twirl angle"
 
 
 def test_backend_solves_from_scratch_without_the_studio_camera_poses():

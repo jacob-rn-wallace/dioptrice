@@ -359,6 +359,17 @@ def _place_to_dict(place: model.PlaceRelation | None) -> dict[str, Any] | None:
         if a.self_bound is not None:
             entry["self"], entry["parent"] = a.self_bound, a.parent_bound
         out[ax] = entry
+    if place.rotated_bbox:
+        out["rotated_bbox"] = True
+    return out
+
+
+def _angle_to_dict(a: model.AngleSpec) -> Any:
+    if a.value is not None:
+        return float(a.value)
+    out: dict[str, Any] = {"guess": a.guess, "min": a.lo, "max": a.hi}
+    if a.prior_sd is not None:
+        out["prior_sd"] = a.prior_sd
     return out
 
 
@@ -381,8 +392,18 @@ def _spec_to_dict(spec: ModelSpec) -> dict[str, Any]:
                 "self_face": p.attach.self_face,
                 "twist_deg": p.attach.twist_deg,
             }
+        if p.rotate is not None:
+            entry["rotate"] = {"axis": p.rotate.axis, "angle": p.rotate.angle, "pivot": p.rotate.pivot}
         prims_out[pn] = entry
+    extra: dict[str, Any] = {}
+    if spec.angles:
+        extra["angles"] = {k: _angle_to_dict(v) for k, v in spec.angles.items()}
+    if spec.known:
+        extra["known"] = {
+            k: {"value": v.value, "tol": v.tol, "source": v.source, "role": v.role} for k, v in spec.known.items()
+        }
     return {
+        **extra,
         "name": spec.name,
         "dims": {k: (float(v) if v is not None else None) for k, v in spec.dims.items()},
         "guess": {k: float(v) for k, v in spec.guess.items()},

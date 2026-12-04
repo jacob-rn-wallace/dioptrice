@@ -38,6 +38,11 @@ function applyBackendResult(rep) {
     // keep the user's value for symbols the data cannot determine
     if (sym && !sym.isConst && (s.status === 'determined' || s.status === 'weak')) sym.value = s.value;
   }
+  // twirl angles: keep the user's value for an angle the data cannot determine
+  for (const [bid, a] of Object.entries(rep.angles || {})) {
+    const blk = State.blocks[bid];
+    if (blk && blk.relation.twirl && (a.status === 'determined' || a.status === 'weak')) blk.relation.twirl.angle = a.value;
+  }
   for (const [id, c] of Object.entries(rep.cameras)) {
     const cam = State.cameras.find(x => x.id === id);
     if (!cam) continue;
@@ -74,6 +79,10 @@ function renderBackendReport(rep) {
     `<tr><td class="mono">${escHtml(name)}</td><td class="mono">${fmt(s.value)}</td>` +
     `<td class="mono">${s.sd === null ? '—' : '± ' + fmt(s.sd)}</td>` +
     `<td><span class="be-chip be-${s.status.replace(' ', '-')}">${escHtml(s.status)}</span></td></tr>`).join('');
+  const angRows = Object.entries(rep.angles || {}).map(([bid, a]) =>
+    `<tr><td class="mono">${escHtml(bid)} twirl ${escHtml(a.axis)}</td><td class="mono">${a.value.toFixed(1)}°</td>` +
+    `<td class="mono">${a.sd === null ? '—' : '± ' + a.sd.toFixed(1) + '°'}</td>` +
+    `<td><span class="be-chip be-${a.status.replace(' ', '-')}">${escHtml(a.status)}</span></td></tr>`).join('');
   const camRows = Object.entries(rep.cameras).map(([id, c]) =>
     `<tr><td class="mono">${escHtml(id)}</td><td class="mono">f ${c.intr.f.toFixed(0)}</td>` +
     (c.intr.k1 === undefined ? '' : `<td class="mono">k1 ${c.intr.k1.toFixed(3)}${c.k_sd ? ' ± ' + c.k_sd[0].toFixed(3) : ''}</td>`) +
@@ -83,6 +92,7 @@ function renderBackendReport(rep) {
   el.innerHTML =
     `<div class="be-head mono">RMS ${rep.overall_rms_px2000 === null ? '—' : rep.overall_rms_px2000.toFixed(2)} px (2000 px scale) · ${rep.n_links} links · ${Object.keys(rep.cameras).length} cameras</div>` +
     `<table class="be-table"><thead><tr><th>Symbol</th><th>Value</th><th>sd</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>` +
+    (angRows ? `<div class="be-sub">Twirl angles (degrees)</div><table class="be-table"><tbody>${angRows}</tbody></table>` : '') +
     `<div class="be-sub">Cameras (focal length solved)</div>` +
     `<table class="be-table"><tbody>${camRows}</tbody></table>` +
     auditHtml(rep) +

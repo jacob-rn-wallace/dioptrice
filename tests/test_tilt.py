@@ -210,6 +210,23 @@ def test_a_size_cannot_anchor_and_check_at_once():
             assert msg in str(exc), (msg, exc)
 
 
+def test_rotation_angles_and_known_sizes_survive_the_json_round_trip():
+    from dioptrice.ui.server import _spec_to_dict
+
+    d = _spec_dict()
+    d["dims"] = _known()["dims"]
+    d["known"] = _known()["known"]
+    d["primitives"]["arm"]["place"] = {"to": "base", "rotated_bbox": True, "x": ["CTR", "CTR"], "y": ["MIN", "MAX"]}
+    del d["primitives"]["arm"]["attach"]
+    spec = model.load_model_spec(d)
+    again = model.load_model_spec(_spec_to_dict(spec))
+    assert again.angles == spec.angles and again.known == spec.known
+    assert again.primitives["arm"].rotate == spec.primitives["arm"].rotate
+    assert again.primitives["arm"].place.rotated_bbox
+    f1, f2 = model.primitive_frames(spec, {**spec.initial_dims(), "tilt": 17.0}), model.primitive_frames(again, {**again.initial_dims(), "tilt": 17.0})
+    assert np.allclose(f1["arm"][0], f2["arm"][0]) and np.allclose(f1["arm"][1], f2["arm"][1])
+
+
 if __name__ == "__main__":
     import time
     for tilt in (0.0, 25.0):

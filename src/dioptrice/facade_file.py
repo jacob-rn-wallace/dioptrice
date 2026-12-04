@@ -153,6 +153,10 @@ def apply_result(project: Mapping[str, Any], report: Mapping[str, Any]) -> dict[
         sym = out["symbols"].get(name)
         if sym and not sym.get("isConst") and s["status"] in ("determined", "weak"):
             sym["value"] = s["value"]
+    for bid, a in (report.get("angles") or {}).items():  # twirl angles (degrees)
+        tw = out["blocks"].get(bid, {}).get("relation", {}).get("twirl")
+        if tw is not None and a["status"] in ("determined", "weak"):
+            tw["angle"] = a["value"]
     for cam in out["cameras"]:
         c = report["cameras"].get(cam["id"])
         if c:
@@ -163,6 +167,7 @@ def apply_result(project: Mapping[str, Any], report: Mapping[str, Any]) -> dict[
         "overall_rms_px2000": report["overall_rms_px2000"],
         "horizon_rms_px2000": report.get("horizon_rms_px2000"),
         "symbols": {n: {"sd": s["sd"], "status": s["status"]} for n, s in report["symbols"].items()},
+        "angles": {b: {"value": a["value"], "sd": a["sd"], "status": a["status"]} for b, a in (report.get("angles") or {}).items()},
         "warnings": report["warnings"],
         "notes": report["notes"],
     }

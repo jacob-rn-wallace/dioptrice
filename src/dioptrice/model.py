@@ -100,6 +100,7 @@ class PlaceRelation:
 
     to: str
     axes: dict[str, AxisPlace] = field(default_factory=dict)
+    rotated_bbox: bool = False
 
 
 @dataclass(frozen=True)
@@ -413,6 +414,22 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
                 twist_deg=float(attach_raw.get("twist_deg", 0.0)),
             )
 
+        rotate: RotateRelation | None = None
+        rot_raw = pdata.get("rotate")
+        if rot_raw is not None:
+            if not isinstance(rot_raw, Mapping) or rot_raw.get("axis") not in _AXIS_INDEX or "angle" not in rot_raw:
+                raise ModelError(f"'rotate' on {pname!r} needs 'axis' (x, y or z) and 'angle'")
+            ang = rot_raw["angle"]
+            if isinstance(ang, str):
+                if ang not in angles:
+                    raise ModelError(f"'rotate' on {pname!r} references unknown angle {ang!r}")
+            else:
+                ang = float(ang)
+            pivot = str(rot_raw.get("pivot", "centre"))
+            if pivot != "centre":
+                _validate_face_name(pivot)
+            rotate = RotateRelation(axis=str(rot_raw["axis"]), angle=ang, pivot=pivot)
+
         place: PlaceRelation | None = None
         place_raw = pdata.get("place")
         if place_raw is not None:
@@ -442,23 +459,16 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
                     parent_bound=None if pb is None else str(pb),
                     offset=_sym_or_num(a.get("offset", 0.0), "offset"),
                 )
-            place = PlaceRelation(to=str(place_raw["to"]), axes=axes)
-
-        rotate: RotateRelation | None = None
-        rot_raw = pdata.get("rotate")
-        if rot_raw is not None:
-            if not isinstance(rot_raw, Mapping) or rot_raw.get("axis") not in _AXIS_INDEX or "angle" not in rot_raw:
-                raise ModelError(f"'rotate' on {pname!r} needs 'axis' (x, y or z) and 'angle'")
-            ang = rot_raw["angle"]
-            if isinstance(ang, str):
-                if ang not in angles:
-                    raise ModelError(f"'rotate' on {pname!r} references unknown angle {ang!r}")
-            else:
-                ang = float(ang)
-            pivot = str(rot_raw.get("pivot", "centre"))
-            if pivot != "centre":
-                _validate_face_name(pivot)
-            rotate = RotateRelation(axis=str(rot_raw["axis"]), angle=ang, pivot=pivot)
+            rotated_bbox = bool(place_raw.get("rotated_bbox", False))
+            if rotated_bbox:
+                if rotate is None:
+                    raise ModelError(f"'place' on {pname!r}: rotated_bbox needs a 'rotate' on the same primitive")
+                if kind not in ("box", "wedge", "pyramid") and not (kind in ("cylinder", "cone") and params):
+                    raise ModelError(
+                        f"'place' on {pname!r}: rotated_bbox is implemented for box, wedge, pyramid, "
+                        f"cylinder and cone (not {kind!r})"
+                    )
+            place = PlaceRelation(to=str(place_raw["to"]), axes=axes, rotated_bbox=rotated_bbox)
 
         primitives[str(pname)] = PrimitiveSpec(
             name=str(pname),
@@ -600,6 +610,53 @@ def _bound(extent: float, which: str) -> float:
     return -0.5 * extent if which == "MIN" else (0.5 * extent if which == "MAX" else 0.0)
 
 
+def _rotation_of(
+    spec: ModelSpec, dims: Mapping[str, float], name: str
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """``(R_theta, pivot)`` of a primitive's own ``rotate`` in its local frame, or ``None``."""
+    rel = spec.primitives[name].rotate
+    if rel is None:
+        return None
+    ang = rel.angle
+    deg = (float(dims[ang]) if ang in dims else spec.angle_defaults()[ang]) if isinstance(ang, str) else float(ang)
+    axis = np.zeros(3, dtype=float)
+    axis[_AXIS_INDEX[rel.axis]] = 1.0
+    Rth = cv2.Rodrigues(axis * math.radians(deg))[0]
+    piv = np.zeros(3, dtype=float)
+    if rel.pivot != "centre":
+        piv = face_vector(rel.pivot) * primitive_size(spec, dims, name) / 2.0
+    return Rth, piv
+
+
+def rotated_extent(
+    spec: ModelSpec, dims: Mapping[str, float], name: str, Rth: np.ndarray, piv: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Axis-aligned bounds ``(lo, hi)`` of a primitive turned by ``Rth`` about ``piv``.
+
+    In the primitive's own centred frame, before it is placed. Exact for boxes, wedges and
+    pyramids (their vertices) and for upright round solids (their end circles). Not
+    implemented for bays and domes.
+    """
+    prim = spec.primitives[name]
+    if is_round_upright(prim):
+        p = primitive_params(spec, dims, name)
+        r0, r1, h = p["radius"], p.get("top_radius", p["radius"]), p["height"]
+        n = Rth @ np.array([0.0, 1.0, 0.0])
+        e = np.sqrt(np.clip(1.0 - n * n, 0.0, 1.0))  # half extent of a unit circle along each axis
+        cb = Rth @ (np.array([0.0, -0.5 * h, 0.0]) - piv) + piv
+        ct = Rth @ (np.array([0.0, 0.5 * h, 0.0]) - piv) + piv
+        return np.minimum(cb - r0 * e, ct - r1 * e), np.maximum(cb + r0 * e, ct + r1 * e)
+    if prim.kind == "box":
+        h = primitive_size(spec, dims, name) / 2.0
+        verts = np.array([[sx * h[0], sy * h[1], sz * h[2]] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+    elif prim.kind in ("wedge", "pyramid"):
+        verts = np.vstack(primitive_faces(spec, dims, name))
+    else:
+        raise ModelError(f"rotated_bbox is not implemented for {prim.kind!r} ({name!r})")
+    q = (verts - piv) @ Rth.T + piv
+    return q.min(axis=0), q.max(axis=0)
+
+
 def primitive_frames(
     spec: ModelSpec, dims: Mapping[str, float]
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
@@ -609,18 +666,9 @@ def primitive_frames(
 
     def finish(name: str, R: np.ndarray, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Apply the primitive's own ``rotate`` (if any) and store its frame."""
-        rel = spec.primitives[name].rotate
-        if rel is not None:
-            ang = rel.angle
-            deg = (
-                float(dims[ang]) if ang in dims else spec.angle_defaults()[ang]
-            ) if isinstance(ang, str) else float(ang)
-            axis = np.zeros(3, dtype=float)
-            axis[_AXIS_INDEX[rel.axis]] = 1.0
-            Rth = cv2.Rodrigues(axis * math.radians(deg))[0]
-            piv = np.zeros(3, dtype=float)
-            if rel.pivot != "centre":
-                piv = face_vector(rel.pivot) * primitive_size(spec, dims, name) / 2.0
+        rot = _rotation_of(spec, dims, name)
+        if rot is not None:
+            Rth, piv = rot
             t = t + R @ (piv - Rth @ piv)
             R = R @ Rth
         frames[name] = (R, t)
@@ -641,13 +689,21 @@ def primitive_frames(
             sp = primitive_size(spec, dims, prim.place.to)
             sc = primitive_size(spec, dims, name)
             t_loc = np.zeros(3, dtype=float)
+            lo = hi = None
+            if prim.place.rotated_bbox:  # bounds of the turned shape (the Studio's twirl)
+                Rth, piv = _rotation_of(spec, dims, name)
+                lo, hi = rotated_extent(spec, dims, name, Rth, piv)
             for i, ax in enumerate("xyz"):
                 a = prim.place.axes.get(ax)
                 if a is None:
                     continue
                 off = _num(dims, a.offset)
                 if a.self_bound is not None and a.parent_bound is not None:
-                    t_loc[i] = _bound(sp[i], a.parent_bound) - _bound(sc[i], a.self_bound) + off
+                    if lo is not None:
+                        sb = {"MIN": lo[i], "MAX": hi[i], "CTR": 0.5 * (lo[i] + hi[i])}[a.self_bound]
+                    else:
+                        sb = _bound(sc[i], a.self_bound)
+                    t_loc[i] = _bound(sp[i], a.parent_bound) - sb + off
                 else:
                     t_loc[i] = off
             return finish(name, Rp, Rp @ t_loc + tp)

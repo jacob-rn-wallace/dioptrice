@@ -23,13 +23,15 @@ Frames and conventions:
   are scaled back.
 
 Honest limits (reported to the caller, never hidden):
-- Twirl and free (3-DOF) rotations are not supported by the library yet and are
-  rejected with the names of the blocks.
+- Free (3-DOF) rotations are not supported by the library yet and are rejected with
+  the names of the blocks. A single-axis twirl is supported (see below).
 - Dome, cylinder and cone have no straight edges: they are observed through horizon
   (outline) points, ``cameras[].limbs = [{blockId, points: [{x, y}, ...]}]``. Without
   horizon marks their dimensions are reported as not determined. Marks linked to the
   ground plane, or to the mesh edges of an old faceted dome, are dropped and counted.
-- Per-camera locks and a ``dome_h`` height are ignored. Radial distortion is solved only when the
+- Single-axis twirl is solved for box, wedge, pyramid, cylinder and cone blocks (angle in degrees, reported in
+  ``angles`` with sd and status; a locked twirl stays fixed); free rotations and a twirl on a bay or dome are
+  rejected. Per-camera locks and a ``dome_h`` height are ignored. Radial distortion is solved only when the
   payload sets ``distortion`` to ``"k1"`` or ``"k1k2"`` (optional ``distortion_prior``, default 0.1);
   the Studio's ``k1``/``k2`` (radius normalised by 768 px) are converted to and from the library's
   (half image diagonal) and returned in ``cameras[].intr`` with ``k_sd``.
@@ -107,6 +109,14 @@ def _check_name(name: str) -> str:
     return name
 
 
+_TWIRL_TYPES = ("box", "wedge", "pyramid", "cylinder", "cone")
+
+
+def twirl_angle_name(block_id: str) -> str:
+    """Library angle symbol of a block's twirl."""
+    return f"{block_id}_twirl"
+
+
 def working_scale(world_edges: Mapping[str, Any]) -> float:
     """Power of ten that makes the model a few hundred units across (1 if it already is)."""
     extent = 0.0
@@ -141,20 +151,26 @@ def build_spec(
     ``k`` multiplies every length (see ``working_scale``).
     """
     unsupported = [
-        bid
-        for bid, b in blocks.items()
-        if bid != GROUND
-        and (
-            not b.get("relation", {}).get("axisAligned", True)
-            or b.get("relation", {}).get("twirl", {}).get("enabled", False)
-        )
+        bid for bid, b in blocks.items() if bid != GROUND and not b.get("relation", {}).get("axisAligned", True)
     ]
     if unsupported:
         raise BridgeError(
-            "Twirl and free rotations are not supported by the backend solver yet "
-            f"(blocks: {', '.join(unsupported)}). Use axis-aligned relations or the browser solver."
+            "Free rotations are not supported by the backend solver yet "
+            f"(blocks: {', '.join(unsupported)}). Use axis-aligned relations or a single-axis twirl, "
+            "or the browser solver."
+        )
+    no_twirl = [
+        bid for bid, b in blocks.items()
+        if bid != GROUND and b.get("relation", {}).get("twirl", {}).get("enabled", False)
+        and b.get("type") not in _TWIRL_TYPES
+    ]
+    if no_twirl:
+        raise BridgeError(
+            "Twirl is supported for box, wedge, pyramid, cylinder and cone blocks, not for "
+            + ", ".join(f"{bid} ({blocks[bid].get('type')})" for bid in no_twirl) + "."
         )
     used: list[str] = []
+    angles: dict[str, Any] = {}
     prims: dict[str, Any] = {}
 
     def sym(name: str) -> str:
@@ -195,10 +211,25 @@ def build_spec(
                     f"Dome {bid!r}: the backend models a half sphere with one radius; "
                     f"height symbol {p['height']!r} is ignored."
                 )
+        tw = b.get("relation", {}).get("twirl", {})
+        if tw.get("enabled", False):
+            aname = twirl_angle_name(bid)
+            if aname in symbols:
+                raise BridgeError(f"Symbol {aname!r} clashes with the angle of block {bid!r}'s twirl")
+            ang = float(tw.get("angle", 0.0))
+            angles[aname] = (
+                ang if tw.get("isConst", False)
+                else {"guess": max(-179.0, min(179.0, ang)), "min": -180.0, "max": 180.0}
+            )
+            # The Studio turns a block about its own origin (base centre) and places it by the
+            # bounds of the turned shape: pivot f-y and a rotated-bbox placement.
+            prim["rotate"] = {"axis": str(tw.get("axis", "Y")).lower(), "angle": aname, "pivot": "f-y"}
         if b.get("parentId"):
             if b["parentId"] not in blocks:
                 raise BridgeError(f"Block {bid!r} has unknown parent {b['parentId']!r}")
             prim["place"] = _place(b["relation"], b["parentId"], k)
+            if tw.get("enabled", False):
+                prim["place"]["rotated_bbox"] = True
         prims[bid] = prim
 
     dims: dict[str, float | None] = {}
@@ -221,6 +252,7 @@ def build_spec(
             "dims": dims,
             "guess": guess,
             "primitives": prims,
+            "angles": angles,
             "instances": [INSTANCE],
             "features": [],
         }
@@ -526,6 +558,24 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
             status, sd_val = ("weak" if sd > 0.25 * v else "determined"), float(sd)
         sym_out[name] = {"value": v, "sd": sd_val, "status": status}
 
+    angles_out: dict[str, Any] = {}
+    for bid, b in payload["blocks"].items():
+        aname = twirl_angle_name(bid)
+        if aname not in spec.angles:
+            continue
+        a = spec.angles[aname]
+        if a.value is not None:
+            angles_out[bid] = {"name": aname, "axis": b["relation"]["twirl"].get("axis", "Y"),
+                               "value": float(a.value), "sd": None, "status": "locked"}
+            continue
+        sd = res.sd.get(aname)
+        if sd is None or not math.isfinite(sd):
+            status, sd_val = "not determined", None
+        else:
+            status, sd_val = ("weak" if sd > bundle.ANGLE_WEAK_SD_DEG else "determined"), float(sd)
+        angles_out[bid] = {"name": aname, "axis": b["relation"]["twirl"].get("axis", "Y"),
+                           "value": float(res.dims[aname]), "sd": sd_val, "status": status}
+
     cams_out: dict[str, Any] = {}
     for cid, cr in res.cameras.items():
         cams_out[cid] = {
@@ -555,6 +605,7 @@ def solve_studio_project(payload: Mapping[str, Any]) -> dict[str, Any]:
         "overall_rms_px2000": res.edge_rms_px2000,
         "horizon_rms_px2000": res.limb_rms_px2000,
         "symbols": sym_out,
+        "angles": angles_out,
         "cameras": cams_out,
         "not_posed": not_posed,
         "warnings": list(res.warnings),
