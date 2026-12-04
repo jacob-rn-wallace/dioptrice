@@ -108,7 +108,7 @@ def world_edges(project: Mapping[str, Any]) -> dict[str, list[list[list[float]]]
 
 def to_payload(
     project: Mapping[str, Any], *, seed_cameras: bool | str = "auto",
-    distortion: str = "none", distortion_prior: float = 0.1,
+    distortion: str = "none", distortion_prior: float = 0.1, distortion_min_marks: int = 15,
 ) -> dict[str, Any]:
     """Build the ``studio_bridge`` payload from a project (sizes default to 768 x 512)."""
     cams = []
@@ -122,19 +122,23 @@ def to_payload(
         "seed_cameras": seed_cameras,
         "distortion": distortion,
         "distortion_prior": distortion_prior,
+        "distortion_min_marks": distortion_min_marks,
     }
 
 
 def solve_facade(
     project: Mapping[str, Any], *, seed_cameras: bool | str = "auto",
-    distortion: str = "none", distortion_prior: float = 0.1,
+    distortion: str = "none", distortion_prior: float = 0.1, distortion_min_marks: int = 15,
 ) -> dict[str, Any]:
     """Solve a project with the Python solver; returns the ``studio_bridge`` report.
 
     ``distortion`` is ``none`` (default; the cameras' k1/k2 are ignored), ``k1`` or ``k1k2``.
     """
     return sb.solve_studio_project(
-        to_payload(project, seed_cameras=seed_cameras, distortion=distortion, distortion_prior=distortion_prior)
+        to_payload(
+            project, seed_cameras=seed_cameras, distortion=distortion, distortion_prior=distortion_prior,
+            distortion_min_marks=distortion_min_marks,
+        )
     )
 
 

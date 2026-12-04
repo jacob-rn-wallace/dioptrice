@@ -356,6 +356,9 @@
                 <option value="k1k2">k1 and k2 per camera</option>
               </select>
             </label>
+            <label class="be-foot" style="display:flex;gap:6px;align-items:center;margin:0 0 6px;">Min marks per photo for a k sd
+              <input id="be-dist-min" type="number" min="1" step="1" value="15" style="width:60px;">
+            </label>
             <button class="btn btn-primary" id="btn-solve-backend" style="width:100%;padding:6px 10px;">Solve with uncertainties</button>
             <div class="be-foot">Solves dimensions and cameras together, including focal length and principal point, and reports a standard deviation per dimension. Slower than the browser solver; needs the Studio opened through <span class="mono">dioptrice ui</span> at /studio/.</div>
             <div id="backend-report"></div>

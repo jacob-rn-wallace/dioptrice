@@ -12,6 +12,7 @@ function buildBackendPayload() {
   const dsel = document.getElementById('be-distortion');
   return {
     distortion: dsel ? dsel.value : 'none',
+    distortion_min_marks: Math.max(1, Math.round(Number((document.getElementById('be-dist-min') || {}).value) || 15)),
     symbols: JSON.parse(JSON.stringify(State.symbols)),
     blocks: JSON.parse(JSON.stringify(State.blocks)),
     world_edges,

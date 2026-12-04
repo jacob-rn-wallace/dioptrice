@@ -409,6 +409,7 @@ def _options(payload: Mapping[str, Any], **kw: Any) -> bundle.BundleOptions:
     return bundle.BundleOptions(
         distortion=str(payload.get("distortion", "none")),
         distortion_prior=float(payload.get("distortion_prior", 0.1)),
+        distortion_min_marks=int(payload.get("distortion_min_marks", 15)),
         **kw,
     )
 

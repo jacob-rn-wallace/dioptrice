@@ -22,8 +22,11 @@ Honest limits:
   radial terms, free only in the final stage, with a zero-centred prior (``distortion_prior``). Observed pixel
   = ``c + (q - c)(1 + k1 r^2 + k2 r^4)`` with ``q`` the ideal pixel and ``r`` the distance from the principal
   point over half the image diagonal. Point residuals distort the prediction; edge and horizon marks are
-  undistorted instead. An edge mark is its two end points, so a straight edge does not reveal curvature
-  between them: distortion is constrained by where edges sit, not by how they bend. Ray angles and
+  undistorted instead. An edge clicked with only two points does not reveal curvature, so distortion is then
+  constrained by where edges sit, not by how they bend; an edge clicked with three or more points also adds
+  straightness residuals (each click's distance from the best-fit line of the undistorted clicks) in the model
+  bundle. ``distortion_share="camera"`` ties k across photographs whose mark files carry the same ``camera``
+  value; ``distortion_min_marks`` flags a k resting on too few marks (no sd, a warning). Ray angles and
   triangulation start values use the raw pixels. Tangential, fisheye and checkerboard calibration are out of scope.
 - Gauss-Newton covariance captures statistical uncertainty only; narrow ray
   intersection angles (``max_ray_angle_deg``) and confounded model parameters
@@ -88,6 +91,7 @@ class BundleOptions:
     distortion: str = "none"  # "none" | "k1" | "k1k2": per-camera radial terms, solved in the final stage
     distortion_prior: float = 0.1  # sigma of the zero-centred prior on each k (normalised radius)
     distortion_min_marks: int = 15  # a camera with fewer marks still fits k, but it is reported as not reliable
+    distortion_share: str = "none"  # "camera": photographs with the same mark-file `camera` metadata share one k
 
 
 @dataclass
@@ -208,6 +212,7 @@ class ModelBundleResult:
     edge_rms_px2000: float | None
     warnings: list[str] = field(default_factory=list)
     limb_rms_px2000: float | None = None
+    straightness_rms_px2000: float | None = None  # RMS bend of 3+ click edges once undistorted (distortion on)
 
 
 def _cam_vec_from_estimate(est: CameraPoseEstimate | CameraResult) -> np.ndarray:
@@ -275,9 +280,31 @@ def undistort_px(p: np.ndarray, cam_vec: np.ndarray, width: int, height: int) ->
     return c + d
 
 
+def _k_groups(pids: Sequence[str], by_photo: Mapping[str, Sequence[Any]], opts: BundleOptions) -> np.ndarray:
+    """Index of the camera whose k each camera uses: itself, or the first photograph with the same camera label."""
+    if opts.distortion_share not in ("none", "camera"):
+        raise BundleError(f"distortion_share must be 'none' or 'camera', not {opts.distortion_share!r}")
+    rep = np.arange(len(pids))
+    if opts.distortion_share == "camera":
+        first: dict[str, int] = {}
+        for i, pid in enumerate(pids):
+            label = next((mf.camera for mf in by_photo.get(pid, []) if mf.camera), None)
+            if label is not None:
+                rep[i] = first.setdefault(str(label), i)
+    return rep
+
+
+def _add_k_cols(S: Any, rows: slice, ci: int, k_rep: np.ndarray, fc_map: Mapping[int, int], base: int, cp: int) -> None:
+    """Sparsity: camera ``ci``'s rows also depend on the k columns of the camera it shares k with."""
+    r = int(k_rep[ci])
+    if cp > CAM_NP and r != ci and r in fc_map:
+        col = base + cp * fc_map[r]
+        S[rows, col + CAM_NP : col + cp] = 1
+
+
 def _k_report(
     C: np.ndarray, cov: np.ndarray | None, base: int, npc: int, ndist: int, pids: Sequence[str], sigma: float,
-    n_marks: Sequence[int] = (), min_marks: int = 0,
+    n_marks: Sequence[int] = (), min_marks: int = 0, k_rep: np.ndarray | None = None,
 ) -> tuple[dict[str, tuple[float, float] | None], list[str]]:
     """Per-camera sd of the solved k terms (Gauss-Newton, statistical only) and weak-term warnings.
 
@@ -287,6 +314,9 @@ def _k_report(
     """
     sds: dict[str, tuple[float, float] | None] = {}
     warns: list[str] = []
+    k_rep = np.arange(len(pids)) if k_rep is None else k_rep
+    if len(n_marks):  # a shared k rests on all the marks of its group
+        n_marks = [int(sum(n_marks[j] for j in range(len(pids)) if k_rep[j] == k_rep[i])) for i in range(len(pids))]
     for ci, pid in enumerate(pids):
         if len(n_marks) and n_marks[ci] < min_marks:
             sds[pid] = None
@@ -296,10 +326,11 @@ def _k_report(
                 "cannot tell a lens from click error. It is a nuisance term here, not a calibration."
             )
             continue
-        if cov is None or cov.shape[0] < base + npc * (ci + 1):
+        ri = int(k_rep[ci])
+        if cov is None or cov.shape[0] < base + npc * (ri + 1):
             sds[pid] = None
             continue
-        sd = [math.sqrt(max(float(cov[base + npc * ci + 9 + j, base + npc * ci + 9 + j]), 0.0)) for j in range(ndist)]
+        sd = [math.sqrt(max(float(cov[base + npc * ri + 9 + j, base + npc * ri + 9 + j]), 0.0)) for j in range(ndist)]
         sds[pid] = (sd[0], sd[1] if ndist > 1 else 0.0)
         for j, v in enumerate(sd):
             if v >= 0.5 * sigma:
@@ -404,6 +435,33 @@ def _collect_limb_obs(
             if key in limb_lookup:
                 out.setdefault(mf.photo_id, {})[key] = np.asarray(em.points, dtype=float)
     return out
+
+
+def _collect_edge_polys(
+    mark_files: Sequence[MarkFile], skip_photos: set[str], *, qualify_ids: bool = False
+) -> dict[str, dict[str, np.ndarray]]:
+    """Edge marks with 3 or more clicked points, per photograph, keeping every point (n, 2)."""
+    out: dict[str, dict[str, np.ndarray]] = {}
+    for mf in mark_files:
+        if mf.photo_id in skip_photos:
+            continue
+        for eid, em in mf.edges.items():
+            if len(em.points) >= 3:
+                key = marks.scoped_feature_id(mf.feature_set, eid) if qualify_ids else eid
+                out.setdefault(mf.photo_id, {})[key] = np.asarray(em.points, dtype=float)
+    return out
+
+
+def polyline_fit(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Best-fit line through (n, 2) points: its two extreme end points (2, 2) and the signed
+    perpendicular distance of every point (n,) in pixels. Straight marks give zeros; a bent
+    one (lens distortion) does not."""
+    pts = np.asarray(pts, dtype=float).reshape(-1, 2)
+    c = pts.mean(axis=0)
+    _, _, vt = np.linalg.svd(pts - c, full_matrices=False)
+    d, nrm = vt[0], np.array([-vt[0][1], vt[0][0]])
+    t = (pts - c) @ d
+    return np.vstack([c + d * t.min(), c + d * t.max()]), (pts - c) @ nrm
 
 
 def dome_limb_residual(
@@ -762,6 +820,8 @@ def solve_point_bundle(
     C0 = np.hstack([C0, np.zeros((len(posed), ndist))])  # k terms start at zero
     C_init = C0.copy()
     n_marks = np.bincount(tc, minlength=nC)
+    k_rep = _k_groups(posed, by_photo, opts)
+    k_own = (k_rep == np.arange(nC)).astype(float)  # one prior per shared k, on its first camera
     P0 = np.asarray([tri_pts[fid][0] for fid in use_pts], dtype=float) if nP else np.zeros((0, 3))
 
     stage_rms: dict[str, tuple[float, float]] = {}
@@ -789,6 +849,8 @@ def solve_point_bundle(
             P = P0.copy()
             if nfc:
                 C[free_cams, :cp] = vec[: cp * nfc].reshape(nfc, cp)
+            if kd:
+                C[:, CAM_NP:cp] = C[k_rep, CAM_NP:cp]
             if free_pts and nP:
                 P = vec[cp * nfc :].reshape(nP, 3)
             return C, P
@@ -806,7 +868,7 @@ def solve_point_bundle(
                 out[m] = np.where(z[:, None] > 1.0, q - txy[m], 1e3) * sc2000[ci]
             pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, lock_ref_pose, opts)
             if kd:
-                pri.extend((C[:, CAM_NP:cp] / opts.distortion_prior * opts.prior_weight).ravel().tolist())
+                pri.extend((C[:, CAM_NP:cp] / opts.distortion_prior * opts.prior_weight * k_own[:, None]).ravel().tolist())
             return np.concatenate([out.ravel(), np.asarray(pri, dtype=float)])
 
         nx = cp * nfc + (3 * nP if free_pts else 0)
@@ -818,6 +880,7 @@ def solve_point_bundle(
             if ci in fc_map:
                 col = cp * fc_map[ci]
                 S[2 * i : 2 * i + 2, col : col + cp] = 1
+                _add_k_cols(S, slice(2 * i, 2 * i + 2), ci, k_rep, fc_map, 0, cp)
             if free_pts and tk[i] >= 0:
                 pcol = cp * nfc + 3 * int(tk[i])
                 S[2 * i : 2 * i + 2, pcol : pcol + 3] = 1
@@ -866,7 +929,7 @@ def solve_point_bundle(
     cov = _gn_covariance(final_sol, final_nr, final_nx)
     cov_base = npc * len(posed)  # Stage C has all posed cameras free
     k_sds, k_warns = (
-        _k_report(C0, cov, 0, npc, ndist, posed, opts.distortion_prior, n_marks, opts.distortion_min_marks)
+        _k_report(C0, cov, 0, npc, ndist, posed, opts.distortion_prior, n_marks, opts.distortion_min_marks, k_rep)
         if ndist else ({}, [])
     )
 
@@ -1433,6 +1496,8 @@ def solve_model_bundle(
     ref_pt_terms: list[tuple[int, np.ndarray, np.ndarray]] = []
     mod_pt_terms: list[tuple[int, str, str, str, np.ndarray]] = []
     mod_edge_terms: list[tuple[int, str, str, str, tuple[np.ndarray, np.ndarray]]] = []
+    poly_obs = _collect_edge_polys(mark_files, skip, qualify_ids=opts.qualify_ids) if ndist else {}
+    mod_poly: dict[int, np.ndarray] = {}  # edge-term index -> all clicked points (3 or more)
     mod_limb_terms: list[tuple[int, str, str, np.ndarray]] = []
     limb_warnings: list[str] = []
 
@@ -1447,6 +1512,8 @@ def solve_model_bundle(
         for eid, seg in sorted(edge_obs.get(pid, {}).items()):
             if eid in edge_map:
                 ins, pn, ek = edge_map[eid]
+                if eid in poly_obs.get(pid, {}):
+                    mod_poly[len(mod_edge_terms)] = poly_obs[pid][eid]
                 mod_edge_terms.append((ci, ins, pn, ek, seg))
         for lid, lpts in sorted(limb_obs.get(pid, {}).items()):
             if len(lpts) >= 3:
@@ -1468,6 +1535,8 @@ def solve_model_bundle(
         n_marks[t[0]] += 1
     for t in mod_limb_terms:
         n_marks[t[0]] += len(t[3])
+    k_rep = _k_groups(posed, by_photo, opts)
+    k_own = (k_rep == np.arange(len(posed))).astype(float)  # one prior per shared k, on its first camera
 
     C0 = np.asarray([cam_vecs[pid][:CAM_NP] for pid in posed], dtype=float)
     C0 = np.hstack([C0, np.zeros((len(posed), ndist))])  # k terms start at zero ...
@@ -1520,6 +1589,8 @@ def solve_model_bundle(
             C = C0.copy()
             if nfc:
                 C[free_cams, :cp] = vec[nD + 6 * nI :].reshape(nfc, cp)
+            if kd:
+                C[:, CAM_NP:cp] = C[k_rep, CAM_NP:cp]
             return d, poses, C
 
         def resid(vec: np.ndarray) -> np.ndarray:
@@ -1579,11 +1650,16 @@ def solve_model_bundle(
                     u, v = fwd(ci, u, v)
                     out.extend([(u - float(xy_obs[0])) * sc2000[ci], (v - float(xy_obs[1])) * sc2000[ci]])
             # Facade edge residuals
-            for ci, ins, pn, ek, seg in mod_edge_terms:
+            for ti, (ci, ins, pn, ek, seg) in enumerate(mod_edge_terms):
                 R_i, t_i = poses[ins]
                 p0_m, p1_m = ed_local[(pn, ek)]
                 p0_w = R_i @ p0_m + t_i
                 p1_w = R_i @ p1_m + t_i
+                if kd and ti in mod_poly:  # end points of the undistorted polyline's own line
+                    e2, _ = polyline_fit(und_pts(ci, mod_poly[ti]))
+                    seg_use: Any = (e2[0], e2[1])
+                else:
+                    seg_use = und_seg(ci, seg)
                 r1, r2 = facade_edge_residuals_rt(
                     p0_w,
                     p1_w - p0_w,
@@ -1592,7 +1668,7 @@ def solve_model_bundle(
                     f_cams[ci],
                     cx_cams[ci],
                     cy_cams[ci],
-                    und_seg(ci, seg),
+                    seg_use,
                     length_ref_px=opts.edge_length_ref_px,
                 )
                 out.extend([r1 * sc2000[ci], r2 * sc2000[ci]])
@@ -1626,15 +1702,22 @@ def solve_model_bundle(
                             * sc2000[ci]
                         )
 
+            if kd:  # straightness: clicks along one edge must be collinear once undistorted (plumb-line term)
+                for ti in sorted(mod_poly):
+                    ci = mod_edge_terms[ti][0]
+                    _, perp = polyline_fit(und_pts(ci, mod_poly[ti]))
+                    out.extend((perp * sc2000[ci]).tolist())
+
             pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, False, opts)
             if kd:
-                pri.extend((C[:, CAM_NP:cp] / opts.distortion_prior * opts.prior_weight).ravel().tolist())
+                pri.extend((C[:, CAM_NP:cp] / opts.distortion_prior * opts.prior_weight * k_own[:, None]).ravel().tolist())
             return np.asarray(out + pri, dtype=float)
 
         nx = nD + 6 * nI + cp * nfc
         if nx == 0:
             continue
-        n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms)) + n_limb_rows
+        n_poly_rows = sum(len(v) for v in mod_poly.values()) if kd else 0
+        n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms)) + n_limb_rows + n_poly_rows
         nr = n_obs_rows + (3 + kd) * nC
         S = lil_matrix((nr, nx), dtype=int)
 
@@ -1643,6 +1726,7 @@ def solve_model_bundle(
             if ci in fc_map:
                 col = nD + 6 * nI + cp * fc_map[ci]
                 S[row : row + 2, col : col + cp] = 1
+                _add_k_cols(S, slice(row, row + 2), ci, k_rep, fc_map, nD + 6 * nI, cp)
             row += 2
         for ci, ins, _, _, _ in mod_pt_terms:
             if nD:
@@ -1653,6 +1737,7 @@ def solve_model_bundle(
             if ci in fc_map:
                 col = nD + 6 * nI + cp * fc_map[ci]
                 S[row : row + 2, col : col + cp] = 1
+                _add_k_cols(S, slice(row, row + 2), ci, k_rep, fc_map, nD + 6 * nI, cp)
             row += 2
         for ci, ins, _, _, _ in mod_edge_terms:
             if nD:
@@ -1663,6 +1748,7 @@ def solve_model_bundle(
             if ci in fc_map:
                 col = nD + 6 * nI + cp * fc_map[ci]
                 S[row : row + 2, col : col + cp] = 1
+                _add_k_cols(S, slice(row, row + 2), ci, k_rep, fc_map, nD + 6 * nI, cp)
             row += 2
         for ci, ins, _, lpts in mod_limb_terms:
             n_l = len(lpts)
@@ -1674,7 +1760,16 @@ def solve_model_bundle(
             if ci in fc_map:
                 col = nD + 6 * nI + cp * fc_map[ci]
                 S[row : row + n_l, col : col + cp] = 1
+                _add_k_cols(S, slice(row, row + n_l), ci, k_rep, fc_map, nD + 6 * nI, cp)
             row += n_l
+        if kd:
+            for ti in sorted(mod_poly):
+                ci, n_p = mod_edge_terms[ti][0], len(mod_poly[ti])
+                if ci in fc_map:
+                    col = nD + 6 * nI + cp * fc_map[ci]
+                    S[row : row + n_p, col : col + cp] = 1
+                    _add_k_cols(S, slice(row, row + n_p), ci, k_rep, fc_map, nD + 6 * nI, cp)
+                row += n_p
         for ci in range(nC):
             if ci in fc_map:
                 col = nD + 6 * nI + cp * fc_map[ci]
@@ -1776,13 +1871,18 @@ def solve_model_bundle(
         d2 = float(np.sum(((q[0] - xy_obs) * sc2000[ci]) ** 2))
         pt_err2.append(d2)
         per_cam_err2[ci].append(d2)
-    for ci, ins, pn, ek, seg in mod_edge_terms:
+    straight_err2: list[float] = []
+    for ti, (ci, ins, pn, ek, seg) in enumerate(mod_edge_terms):
         w, h = posed_sizes[ci]
         R_i, t_i = final_poses[ins]
         p0_m, p1_m = ed_final[(pn, ek)]
         p0_w = R_i @ p0_m + t_i
         p1_w = R_i @ p1_m + t_i
-        if ndist:
+        if ndist and ti in mod_poly:
+            e2, perp = polyline_fit(undistort_px(mod_poly[ti], C0[ci], w, h))
+            seg = (e2[0], e2[1])
+            straight_err2.extend(((perp * sc2000[ci]) ** 2).tolist())
+        elif ndist:
             ud = undistort_px(np.asarray(seg, dtype=float).reshape(2, 2), C0[ci], w, h)
             seg = (ud[0], ud[1])
         r1, r2 = facade_edge_residuals(
@@ -1838,7 +1938,8 @@ def solve_model_bundle(
     if ndist and final_sol is not None:
         cov_k = _gn_covariance(final_sol, len(final_sol.fun), len(final_sol.x))
         k_sds, k_warns = _k_report(
-            C0, cov_k, nD + 6 * nI, npc, ndist, posed, opts.distortion_prior, n_marks, opts.distortion_min_marks
+            C0, cov_k, nD + 6 * nI, npc, ndist, posed, opts.distortion_prior, n_marks, opts.distortion_min_marks,
+            k_rep,
         )
         warnings.extend(k_warns)
 
@@ -1873,4 +1974,5 @@ def solve_model_bundle(
         edge_rms_px2000=float(math.sqrt(float(np.mean(ed_err2)))) if ed_err2 else None,
         warnings=warnings,
         limb_rms_px2000=float(math.sqrt(float(np.mean(limb_err2)))) if limb_err2 else None,
+        straightness_rms_px2000=float(math.sqrt(float(np.mean(straight_err2)))) if straight_err2 else None,
     )

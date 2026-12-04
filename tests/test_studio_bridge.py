@@ -208,17 +208,18 @@ _BUTTON_TEST = """<pre id="hzout">PENDING</pre><script>
 })();</script>"""
 
 
-def test_studio_backend_button_calls_the_server_and_renders_the_report():
+def _run_button_page(script):
+    """Serve the Studio with ``script`` injected, run it in headless Chrome and return its JSON (None: no browser)."""
     chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
     if chrome is None:
-        return  # no browser available: skipped
+        return None  # no browser available: skipped
     import dioptrice.ui.server as ui_server
 
     with tempfile.TemporaryDirectory() as tmp:
         site = Path(tmp) / "studio"
         shutil.copytree(STUDIO_DIR, site)
         idx = site / "index.html"
-        idx.write_text(idx.read_text(encoding="utf-8").replace("</body>", _BUTTON_TEST + "</body>"), encoding="utf-8")
+        idx.write_text(idx.read_text(encoding="utf-8").replace("</body>", script + "</body>"), encoding="utf-8")
         original = ui_server.STUDIO_DIR
         ui_server.STUDIO_DIR = site  # serve the instrumented copy
         srv, _ = create_workbench_server(project_root=tmp, port=0)
@@ -238,11 +239,39 @@ def test_studio_backend_button_calls_the_server_and_renders_the_report():
     marker = '<pre id="hzout">JSON'
     start = out.index(marker) + len(marker)
     res = json.loads(html.unescape(out[start : out.index("</pre>", start)]))
+    return res
+
+
+def test_studio_backend_button_calls_the_server_and_renders_the_report():
+    res = _run_button_page(_BUTTON_TEST)
+    if res is None:
+        return  # no browser available: skipped
     assert res.get("got") and "exception" not in res, res
     assert res["undetermined"] == 0  # the dome is determined through its horizon marks
     assert res["maxErrPct"] < 0.5, res  # determined dimensions recovered from the perturbed start
     assert abs(res["domeKept"] - 1.0) < 0.02  # the dome radius is recovered (it started 15 percent off)
     assert res["undo"] == 1 and res["btnText"] == "Solve with uncertainties"
+
+
+_DIST_TEST = _BUTTON_TEST.replace(
+    "document.getElementById('btn-solve-backend').click();",
+    "document.getElementById('be-distortion').value = 'k1'; document.getElementById('be-dist-min').value = '4';"
+    " window.__payload = buildBackendPayload(); document.getElementById('btn-solve-backend').click();",
+).replace(
+    "out.undo = State.undoStack.length;",
+    "out.undo = State.undoStack.length; out.payloadDist = window.__payload.distortion; out.payloadMin = window.__payload.distortion_min_marks;"
+    " out.k1s = State.cameras.map(c => c.intr.k1); out.tableHasK1 = document.getElementById('backend-report').textContent.includes('k1 ');",
+)
+
+
+def test_studio_distortion_selector_sends_the_mode_and_applies_k1():
+    res = _run_button_page(_DIST_TEST)
+    if res is None:
+        return  # no browser available: skipped
+    assert res.get("got") and "exception" not in res, res
+    assert res["payloadDist"] == "k1" and res["payloadMin"] == 4, res
+    assert all(isinstance(k, (int, float)) for k in res["k1s"]), res  # solved k1 written to every posed camera
+    assert res["tableHasK1"], "the camera table shows k1"
 
 
 def test_backend_solves_from_scratch_without_the_studio_camera_poses():

@@ -457,3 +457,79 @@ def test_camera_with_few_marks_gets_no_sd_and_a_warning():
     assert any(few in w and "only 9 marks" in w for w in res.warnings), res.warnings
     others = [c for pid, c in res.cameras.items() if pid != few]
     assert all(abs(c.k1 - 0.06) < 0.02 for c in others), [c.k1 for c in others]
+
+
+def test_shared_k_per_camera_label_recovers_a_common_lens():
+    """Two lenses, each used for several photographs: sharing k per `camera` label recovers both."""
+    plate = synthetic.make_planar_reference_plate(nx=9, ny=7, pitch_x=100.0, pitch_y=90.0)
+    rng = np.random.default_rng(4)
+    free_pts = {f"OBJ:Q{i}": rng.uniform([-350, -250, -220], [350, 250, -20]) for i in range(30)}
+    cams = synthetic.make_random_cameras(
+        np.array(list(plate.values()) + list(free_pts.values())),
+        n_cameras=8, seed=72, focal_range=(1200.0, 3500.0), fill=1.9,
+    )
+    lens = {c.name: ("A" if i < 4 else "B") for i, c in enumerate(cams)}
+    k_lens = {"A": 0.07, "B": -0.05}
+    obs = synthetic.observe_scene(cams, {**plate, **free_pts}, noise_px=0.4, seed=73)
+    obs = _distort_marks(obs, cams, {c.name: (k_lens[lens[c.name]], 0.0) for c in cams})
+    mfs = []
+    for c in cams:
+        mf = marks.load_mark_file(obs[c.name], photo_id=c.name, feature_set="all")
+        mf.camera = lens[c.name]
+        mfs.append(mf)
+    opts = bundle.BundleOptions(distortion="k1", distortion_share="camera", distortion_min_marks=5)
+    res = bundle.solve_point_bundle(mfs, reference=_make_ref(plate), options=opts)
+    for pid, cr in res.cameras.items():
+        assert abs(cr.k1 - k_lens[lens[pid]]) < 0.01, (pid, cr.k1)
+        assert cr.k_sd is not None and cr.k_sd[0] < 0.01
+    first_a = res.cameras[cams[0].name]
+    assert all(res.cameras[c.name].k1 == first_a.k1 for c in cams[:4])  # exactly one shared value
+    assert res.cameras[cams[4].name].k1 != first_a.k1
+    try:
+        bundle.solve_point_bundle(mfs, reference=_make_ref(plate), options=bundle.BundleOptions(distortion_share="rig"))
+        raise AssertionError("bad share mode accepted")
+    except bundle.BundleError:
+        pass
+
+
+def test_model_bundle_uses_edge_curvature_to_determine_k1():
+    """Edges clicked with 6 points bend under lens distortion; straightness residuals then fix k1."""
+    spec = model.load_model_spec({
+        "name": "tblock",
+        "dims": {"w": None, "d": None, "h": None},
+        "guess": {"w": 200.0, "d": 150.0, "h": 110.0},
+        "primitives": {"base": {"type": "box", "size": ["w", "d", "h"]}},
+        "instances": ["OBJ"],
+        "features": [["base", "c---"], ["base", "c+--"], ["base", "c-+-"], ["base", "c++-"]],
+    })
+    truth = {"w": 240.0, "d": 165.0, "h": 130.0}
+    pose = (cv2.Rodrigues(np.array([0.12, -0.08, 0.25]))[0], np.array([15.0, -20.0, 260.0]))
+    plate = synthetic.make_planar_reference_plate(nx=7, ny=5, pitch_x=110.0, pitch_y=100.0)
+    ref = _make_ref(plate)
+    ed_3d = {model.feature_id("OBJ", pn, ek): seg for (pn, ek), seg in model.model_edges(spec, truth, pose=pose).items()}
+    cloud = np.vstack([np.array(list(plate.values())), np.array([seg[0] for seg in ed_3d.values()])])
+    cams = synthetic.make_random_cameras(cloud, n_cameras=6, seed=93, focal_range=(1200.0, 3500.0), fill=1.9)
+    obs = synthetic.observe_scene(cams, dict(plate), {}, noise_px=0.4, seed=94)
+    rng = np.random.default_rng(7)
+    k_true = {c.name: (float(rng.uniform(0.04, 0.09)), 0.0) for c in cams}
+    for cam in cams:  # long edges: six clicks along each, projected exactly, then distorted below
+        for eid, (p0, p1) in ed_3d.items():
+            P = np.array([np.asarray(p0) + t * (np.asarray(p1) - np.asarray(p0)) for t in np.linspace(0.05, 0.95, 6)])
+            uv, z = synthetic.project_points(cam, P)
+            if np.all(z > 1.0) and np.all((uv[:, 0] >= 0) & (uv[:, 0] < cam.width) & (uv[:, 1] >= 0) & (uv[:, 1] < cam.height)):
+                uv = uv + rng.normal(0.0, 0.4, uv.shape)
+                obs[cam.name]["edges"][eid] = {"visible": True, "pending": False,
+                                               "points": [{"x": float(a), "y": float(b)} for a, b in uv]}
+    obs = _distort_marks(obs, cams, k_true)
+    mfs = [marks.load_mark_file(obs[c.name], photo_id=c.name, feature_set="all") for c in cams]
+    res = bundle.solve_model_bundle(spec, mfs, reference=ref, options=bundle.BundleOptions(distortion="k1", distortion_min_marks=5))
+    assert res.straightness_rms_px2000 is not None and res.straightness_rms_px2000 < 1.5, res.straightness_rms_px2000
+    n_ok = 0
+    for pid, cr in res.cameras.items():
+        if cr.k_sd is None:
+            continue
+        assert abs(cr.k1 - k_true[pid][0]) < max(4.0 * cr.k_sd[0], 1e-9) and abs(cr.k1 - k_true[pid][0]) < 0.02, (pid, cr.k1, k_true[pid], cr.k_sd)
+        n_ok += 1
+    assert n_ok >= 4, n_ok
+    for sym, tv in truth.items():
+        assert abs(res.dims[sym] - tv) < 3.0, (sym, res.dims[sym], tv)

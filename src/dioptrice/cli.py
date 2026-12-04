@@ -302,6 +302,8 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         qualify_ids=args.qualify_ids,
         distortion=args.distortion,
         distortion_prior=args.distortion_prior,
+        distortion_min_marks=args.distortion_min_marks,
+        distortion_share=args.distortion_share,
     )
     pt_res = bundle.solve_point_bundle(
         mfs, reference=ref, skip_photos=skip, options=opts
@@ -430,7 +432,8 @@ def _cmd_facade(args: argparse.Namespace) -> int:
         return 0
     start = {"auto": "auto", "scratch": False, "seeded": True}[args.start]
     report = facade_file.solve_facade(
-        project, seed_cameras=start, distortion=args.distortion, distortion_prior=args.distortion_prior
+        project, seed_cameras=start, distortion=args.distortion, distortion_prior=args.distortion_prior,
+        distortion_min_marks=args.distortion_min_marks,
     )
     print(f"Solved {report['n_links']} edge links and {report['n_horizons']} horizons; "
           f"rms {report['overall_rms_px2000']:.2f} px (2000 px scale)")
@@ -512,6 +515,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--distortion-prior", type=float, default=0.1, metavar="SIGMA",
         help="sigma of the zero-centred prior on each k (default 0.1; normalised radius, half image diagonal = 1)",
     )
+    p_sol.add_argument(
+        "--distortion-min-marks", type=int, default=15, metavar="N",
+        help="a photograph with fewer marks still fits k but gets no sd and a warning (default 15)",
+    )
+    p_sol.add_argument(
+        "--distortion-share", choices=("none", "camera"), default="none",
+        help="'camera': photographs whose mark files carry the same `camera` value share one k (default: one k per photograph)",
+    )
     p_sol.add_argument("--out", default=None)
     p_sol.set_defaults(func=_cmd_solve)
 
@@ -549,6 +560,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="solve per-camera radial distortion (k1 or k1k2); default none ignores the cameras' k1/k2")
     p_fs.add_argument("--distortion-prior", type=float, default=0.1, metavar="SIGMA",
                       help="sigma of the zero-centred prior on each k (default 0.1)")
+    p_fs.add_argument("--distortion-min-marks", type=int, default=15, metavar="N",
+                      help="a photograph with fewer marks gets no k sd and a warning (default 15)")
     p_fs.set_defaults(func=_cmd_facade)
     p_fe = fsub.add_parser("export", help="Write model.json and mark files for the library's own tools")
     p_fe.add_argument("file")
