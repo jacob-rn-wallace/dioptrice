@@ -97,6 +97,8 @@ class BundleOptions:
     distortion_prior: float = 0.1  # sigma of the zero-centred prior on each k (normalised radius)
     distortion_min_marks: int = 15  # a camera with fewer marks still fits k, but it is reported as not reliable
     distortion_straightness: bool = False  # opt in: edges of 3+ clicks add straightness residuals (they lower the reported k sd without improving k)
+    fit_warn_px2000: float = 3.0  # an outline, edge or point rms above this (2000 px scale) draws a warning
+    reseed_rounds: int = 3  # outline-only models: re-seed badly fitting instances from the refined cameras
     length_bound_factor: float = 10.0  # a free length stays within start/F .. start*F; a result at the bound is flagged
     staged_lengths: bool = True  # outline-only models: fit poses with lengths fixed at their guess, then free them
     distortion_share: str = "none"  # "camera": photographs with the same mark-file `camera` metadata share one k
@@ -1217,6 +1219,35 @@ def seed_round_instance_poses(
     return out
 
 
+def instance_outline_rms(
+    spec: ModelSpec,
+    dims: Mapping[str, float],
+    poses: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    cameras: Mapping[str, "CameraResult"],
+    limb_obs: Mapping[str, Mapping[str, np.ndarray]],
+    limb_lookup: Mapping[str, tuple[str, str]],
+) -> dict[str, float]:
+    """Outline RMS (pixels, 2000 px scale) of every instance's round-solid marks at the given solution."""
+    acc: dict[str, list[float]] = {}
+    for pid, per in limb_obs.items():
+        cam = cameras.get(pid)
+        if cam is None:
+            continue
+        sc = 2000.0 / max(cam.width, cam.height)
+        for lid, pts in per.items():
+            ins, pn = limb_lookup[lid]
+            key = (pn, model.LIMB_FEATURE)
+            lm = model.model_round_limbs(spec, dims, pose=poses[ins]).get(key)
+            if lm is None:
+                continue
+            r = round_limb_residuals(
+                cam.R, cam.t, cam.f_px, cam.width / 2.0 + cam.pp_offset[0], cam.height / 2.0 + cam.pp_offset[1],
+                lm, np.asarray(pts, dtype=float),
+            ) * sc
+            acc.setdefault(ins, []).extend(r.tolist())
+    return {k: float(math.sqrt(float(np.mean(np.square(v))))) for k, v in acc.items()}
+
+
 def _match_model_edges(
     spec: ModelSpec,
     edge_obs: Mapping[str, Mapping[str, tuple[np.ndarray, np.ndarray]]],
@@ -1482,7 +1513,84 @@ def facade_initial_estimate(
     return cam_vecs, dims_fit
 
 
+def _limb_lookup(spec: ModelSpec) -> dict[str, tuple[str, str]]:
+    d0 = spec.initial_dims()
+    round_pns = {pn for (pn, _) in model.model_round_limbs(spec, d0)}
+    return {
+        model.feature_id(ins, pn, model.LIMB_FEATURE): (ins, pn)
+        for ins in spec.instances
+        for pn in sorted({k[0] for k in model.model_limbs(spec, d0)} | round_pns)
+    }
+
+
 def solve_model_bundle(
+    spec: ModelSpec,
+    mark_files: Sequence[MarkFile],
+    *,
+    reference: ReferenceObject | None = None,
+    initial_cameras: Mapping[str, CameraPoseEstimate | CameraResult] | None = None,
+    initial_dims: Mapping[str, float] | None = None,
+    initial_poses: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    fix_instance_poses: bool = False,
+    fix_first_dim_for_scale: bool | None = None,
+    skip_photos: Iterable[str] = (),
+    options: BundleOptions | None = None,
+    focal_guesses: Mapping[str, float] | None = None,
+) -> ModelBundleResult:
+    """Jointly solve model dimensions, instance placements, and cameras over points and edges."""
+    opts = options or BundleOptions()
+    res = _solve_model_bundle_once(
+        spec, mark_files, reference=reference, initial_cameras=initial_cameras, initial_dims=initial_dims,
+        initial_poses=initial_poses, fix_instance_poses=fix_instance_poses,
+        fix_first_dim_for_scale=fix_first_dim_for_scale, skip_photos=skip_photos, options=opts,
+        focal_guesses=focal_guesses,
+    )
+    # Outline-only models: a multi-start run against cameras that are still a little off can leave one
+    # instance in a wrong minimum while the others agree. Re-seed the instances that fit far worse than
+    # the rest from the now refined cameras and solve again (a few rounds); keep the better result.
+    skip = set(skip_photos)
+    limb_lookup = _limb_lookup(spec)
+    if opts.reseed_rounds <= 0 or fix_instance_poses or len(spec.instances) < 2 or not limb_lookup:
+        return res
+    sizes, pts_obs, edge_obs, _ = _group_mark_files(mark_files, skip, qualify_ids=opts.qualify_ids)
+    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids)
+    if not limb_obs or reference is not None or _match_model_edges(spec, edge_obs) or _match_model_points(spec, pts_obs):
+        return res
+    reseeded: list[str] = []
+    for rnd in range(opts.reseed_rounds):
+        rms_i = instance_outline_rms(spec, res.dims, res.poses, res.cameras, limb_obs, limb_lookup)
+        if len(rms_i) < 2:
+            break
+        med = float(np.median(list(rms_i.values())))
+        bad = sorted(k for k, v in rms_i.items() if v > max(opts.fit_warn_px2000, 3.0 * med))
+        if not bad:
+            break
+        cv_ = {pid: _cam_vec_from_estimate(c) for pid, c in res.cameras.items()}
+        got = seed_round_instance_poses(spec, res.dims, limb_obs, limb_lookup, cv_, sizes, bad, seed=rnd + 1)
+        if not got:
+            break
+        try:
+            again = _solve_model_bundle_once(
+                spec, mark_files, initial_cameras=res.cameras, initial_poses={**res.poses, **got},
+                initial_dims={**spec.initial_dims(), **{k: v for k, v in res.dims.items()}},
+                skip_photos=skip, options=dataclasses.replace(opts, staged_lengths=False, reseed_rounds=0),
+                focal_guesses=focal_guesses,
+            )
+        except (BundleError, ValueError, IndexError, np.linalg.LinAlgError):
+            break
+        old, new = res.limb_rms_px2000 or math.inf, again.limb_rms_px2000 or math.inf
+        if new >= old:  # no better: keep the first answer (and its warnings)
+            break
+        again.notes = list(res.notes) + [
+            f"Re-seeded {', '.join(bad)} from the refined cameras (round {rnd + 1}): they fitted far worse than "
+            f"the other instances (outline rms {old:.1f} px before, {new:.1f} px after)."
+        ]
+        res = again
+        reseeded += bad
+    return res
+
+
+def _solve_model_bundle_once(
     spec: ModelSpec,
     mark_files: Sequence[MarkFile],
     *,
@@ -1526,17 +1634,16 @@ def solve_model_bundle(
             spec, dims={k: (start_dims[k] if v is None else v) for k, v in spec.dims.items()}
         )
         try:
-            first = solve_model_bundle(
+            first = _solve_model_bundle_once(
                 fixed_spec, mark_files, reference=reference, initial_cameras=initial_cameras,
                 initial_poses=initial_poses, fix_instance_poses=fix_instance_poses, skip_photos=skip,
-                options=dataclasses.replace(opts, staged_lengths=False), focal_guesses=focal_guesses,
+                options=dataclasses.replace(opts, staged_lengths=False, reseed_rounds=0), focal_guesses=focal_guesses,
             )
         except (BundleError, ValueError, IndexError, np.linalg.LinAlgError):
             first = None  # the plain solve below still runs
         if first is not None:
             initial_cameras, initial_poses = first.cameras, first.poses
             solve_notes.extend(n for n in first.notes if "seeded from their outlines" in n)
-            initial_dims = {**start_dims, **{k: v for k, v in first.dims.items() if k in spec.angles}}
             solve_notes.append(
                 "Started in two stages: poses and cameras first with every free length held at its guess "
                 f"(outline rms {first.limb_rms_px2000 if first.limb_rms_px2000 is not None else float('nan'):.2f} px), "
@@ -2228,6 +2335,25 @@ def solve_model_bundle(
             k_sd=k_sds.get(pid),
         )
 
+    for label, err2 in (("outline", limb_err2), ("edge", ed_err2), ("point", pt_err2)):
+        if err2:
+            rms_x = math.sqrt(float(np.mean(err2)))
+            if rms_x > opts.fit_warn_px2000:
+                warnings.append(
+                    f"The {label} fit is poor (rms {rms_x:.1f} px at the 2000 px scale, above {opts.fit_warn_px2000:g}): "
+                    "a mark may be on the wrong feature, an instance may have started in a wrong minimum, or the "
+                    "cameras given are too far off. Do not trust the dimensions."
+                )
+    if limb_err2 and len(roll_ins) > 1:
+        rms_i = instance_outline_rms(spec, final_dims, final_poses, cam_results, limb_obs, limb_lookup)
+        if len(rms_i) > 1:
+            med = float(np.median(list(rms_i.values())))
+            bad = sorted(k for k, v in rms_i.items() if v > max(opts.fit_warn_px2000, 3.0 * med))
+            if bad:
+                warnings.append(
+                    "Instance(s) " + ", ".join(f"{k} ({rms_i[k]:.1f} px)" for k in bad)
+                    + " still fit far worse than the others: check their marks and identity."
+                )
     return ModelBundleResult(
         dims=final_dims,
         sd=sd_out,

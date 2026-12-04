@@ -79,14 +79,14 @@ def _build(seed: int, n_cameras: int = 3, noise_px: float = 2.0, n_clicks: int =
     return spec, dims, poses, cams, mfs
 
 
-def _camera_seeds(cams, rot_deg: float = 1.0, trans_frac: float = 0.01, seed: int = 0):
+def _camera_seeds(cams, rot_deg: float = 1.0, trans_frac: float = 0.01, seed: int = 0, f_frac: float = 0.02):
     rng = np.random.default_rng(seed)
     out = {}
     for c in cams:
         dR = cv2.Rodrigues(rng.normal(size=3) * math.radians(rot_deg) / math.sqrt(3))[0]
         rv = cv2.Rodrigues(dR @ c.R)[0].ravel()
         t = np.asarray(c.t) * (1.0 + trans_frac * rng.normal()) + rng.normal(size=3) * trans_frac * np.linalg.norm(c.t) * 0.3
-        out[c.name] = bundle.CameraResult(photo_id=c.name, width=c.width, height=c.height, rvec=rv, t=t, f_px=c.f_px * (1.0 + 0.02 * rng.normal()),
+        out[c.name] = bundle.CameraResult(photo_id=c.name, width=c.width, height=c.height, rvec=rv, t=t, f_px=c.f_px * (1.0 + f_frac * rng.normal()),
                                           f_start_px=c.f_px, pp_offset=c.pp_offset, rms_px2000=0.0, n_obs=0, from_reference=False)
     return out
 
@@ -182,6 +182,25 @@ def test_outline_only_model_without_cameras_says_what_it_needs():
         raise AssertionError("expected BundleError")
     except bundle.BundleError as exc:
         assert "initial_cameras" in str(exc) and "outline" in str(exc), exc
+
+
+def test_cameras_five_degrees_and_five_percent_off_still_converge_by_reseeding_the_bad_instance():
+    """Scene 11 at 5 deg / 5 percent / 5 percent focal: the first fit leaves one cylinder in a wrong minimum
+    (outline rms 4.5 px, axis 30 degrees off, previously with no warning); it is re-seeded from the refined
+    cameras and fits like the others."""
+    spec, dims, poses, cams, mfs = _build(11)
+    seeds = _camera_seeds(cams, rot_deg=5.0, trans_frac=0.05, f_frac=0.05, seed=11)
+    res = bundle.solve_model_bundle(spec, mfs, initial_cameras=seeds)
+    assert any("Re-seeded" in n for n in res.notes), res.notes
+    assert res.limb_rms_px2000 < 1.5, res.limb_rms_px2000
+    d_err, a_err = _geometry_errors(res, poses)
+    assert d_err < 4.0 and a_err < 2.0, (d_err, a_err)
+    assert abs(res.dims["h"] - LENGTH) < 0.03 * LENGTH and res.checks[0]["passed"]
+    assert not any("poor" in w for w in res.warnings), res.warnings
+    # the calibration rule: whenever a solve of this kind ends badly it must say so
+    again = bundle.solve_model_bundle(spec, mfs, initial_cameras=seeds, options=bundle.BundleOptions(reseed_rounds=0))
+    if again.limb_rms_px2000 > 3.0:
+        assert any("outline fit is poor" in w for w in again.warnings), again.warnings
 
 
 if __name__ == "__main__":
