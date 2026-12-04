@@ -428,3 +428,32 @@ def test_model_bundle_with_k1_edges_and_reference():
         assert err < max(4.0 * cr.k_sd[0], 1e-9) and err < 0.03, (pid, cr.k1, k_true[pid][0], cr.k_sd)
         n_checked += 1
     assert n_checked >= 4, (n_checked, sorted(flagged))
+
+
+def test_camera_with_few_marks_gets_no_sd_and_a_warning():
+    plate = synthetic.make_planar_reference_plate(nx=9, ny=7, pitch_x=100.0, pitch_y=90.0)
+    rng = np.random.default_rng(4)
+    free_pts = {f"OBJ:Q{i}": rng.uniform([-350, -250, -220], [350, 250, -20]) for i in range(30)}
+    cams = synthetic.make_random_cameras(
+        np.array(list(plate.values()) + list(free_pts.values())),
+        n_cameras=8, seed=72, focal_range=(1200.0, 3500.0), fill=1.9,
+    )
+    obs = synthetic.observe_scene(cams, {**plate, **free_pts}, noise_px=0.4, seed=73)
+    k_true = {c.name: (0.06, 0.0) for c in cams}
+    obs = _distort_marks(obs, cams, k_true)
+    few = cams[0].name  # keep only 9 marks in one photograph
+    kept = 0
+    for k, p in obs[few]["points"].items():
+        if p.get("visible"):
+            kept += 1
+            if kept > 9:
+                p.clear(); p.update({"visible": False, "pending": False})
+    mfs = [marks.load_mark_file(obs[c.name], photo_id=c.name, feature_set="all") for c in cams]
+    res = bundle.solve_point_bundle(
+        mfs, reference=_make_ref(plate), options=bundle.BundleOptions(distortion="k1")
+    )
+    cr = res.cameras[few]
+    assert cr.k_sd is None  # a few marks cannot tell a lens from click error: no sd, and a warning
+    assert any(few in w and "only 9 marks" in w for w in res.warnings), res.warnings
+    others = [c for pid, c in res.cameras.items() if pid != few]
+    assert all(abs(c.k1 - 0.06) < 0.02 for c in others), [c.k1 for c in others]

@@ -87,6 +87,7 @@ class BundleOptions:
     edge_length_ref_px: float = 100.0
     distortion: str = "none"  # "none" | "k1" | "k1k2": per-camera radial terms, solved in the final stage
     distortion_prior: float = 0.1  # sigma of the zero-centred prior on each k (normalised radius)
+    distortion_min_marks: int = 15  # a camera with fewer marks still fits k, but it is reported as not reliable
 
 
 @dataclass
@@ -275,7 +276,8 @@ def undistort_px(p: np.ndarray, cam_vec: np.ndarray, width: int, height: int) ->
 
 
 def _k_report(
-    C: np.ndarray, cov: np.ndarray | None, base: int, npc: int, ndist: int, pids: Sequence[str], sigma: float
+    C: np.ndarray, cov: np.ndarray | None, base: int, npc: int, ndist: int, pids: Sequence[str], sigma: float,
+    n_marks: Sequence[int] = (), min_marks: int = 0,
 ) -> tuple[dict[str, tuple[float, float] | None], list[str]]:
     """Per-camera sd of the solved k terms (Gauss-Newton, statistical only) and weak-term warnings.
 
@@ -286,6 +288,14 @@ def _k_report(
     sds: dict[str, tuple[float, float] | None] = {}
     warns: list[str] = []
     for ci, pid in enumerate(pids):
+        if len(n_marks) and n_marks[ci] < min_marks:
+            sds[pid] = None
+            warns.append(
+                f"Photograph {pid!r}: k1 = {C[ci, 9]:+.4f} rests on only {n_marks[ci]} marks "
+                f"(fewer than {min_marks}); its standard deviation is not reported because a few marks "
+                "cannot tell a lens from click error. It is a nuisance term here, not a calibration."
+            )
+            continue
         if cov is None or cov.shape[0] < base + npc * (ci + 1):
             sds[pid] = None
             continue
@@ -751,6 +761,7 @@ def solve_point_bundle(
     C0 = np.asarray([cam_vecs[pid][:CAM_NP] for pid in posed], dtype=float)
     C0 = np.hstack([C0, np.zeros((len(posed), ndist))])  # k terms start at zero
     C_init = C0.copy()
+    n_marks = np.bincount(tc, minlength=nC)
     P0 = np.asarray([tri_pts[fid][0] for fid in use_pts], dtype=float) if nP else np.zeros((0, 3))
 
     stage_rms: dict[str, tuple[float, float]] = {}
@@ -855,7 +866,8 @@ def solve_point_bundle(
     cov = _gn_covariance(final_sol, final_nr, final_nx)
     cov_base = npc * len(posed)  # Stage C has all posed cameras free
     k_sds, k_warns = (
-        _k_report(C0, cov, 0, npc, ndist, posed, opts.distortion_prior) if ndist else ({}, [])
+        _k_report(C0, cov, 0, npc, ndist, posed, opts.distortion_prior, n_marks, opts.distortion_min_marks)
+        if ndist else ({}, [])
     )
 
     cam_results: dict[str, CameraResult] = {}
@@ -1449,6 +1461,13 @@ def solve_model_bundle(
     if not (mod_pt_terms or mod_edge_terms or mod_limb_terms):
         raise BundleError("No model point, edge or horizon observations matched spec")
     n_limb_rows = sum(len(t[3]) for t in mod_limb_terms)
+    n_marks = np.zeros(len(posed), dtype=int)  # marks per camera: points, edges and horizon clicks
+    for t in ref_pt_terms:
+        n_marks[t[0]] += 1
+    for t in mod_pt_terms + mod_edge_terms:
+        n_marks[t[0]] += 1
+    for t in mod_limb_terms:
+        n_marks[t[0]] += len(t[3])
 
     C0 = np.asarray([cam_vecs[pid][:CAM_NP] for pid in posed], dtype=float)
     C0 = np.hstack([C0, np.zeros((len(posed), ndist))])  # k terms start at zero ...
@@ -1819,7 +1838,7 @@ def solve_model_bundle(
     if ndist and final_sol is not None:
         cov_k = _gn_covariance(final_sol, len(final_sol.fun), len(final_sol.x))
         k_sds, k_warns = _k_report(
-            C0, cov_k, nD + 6 * nI, npc, ndist, posed, opts.distortion_prior
+            C0, cov_k, nD + 6 * nI, npc, ndist, posed, opts.distortion_prior, n_marks, opts.distortion_min_marks
         )
         warnings.extend(k_warns)
 
