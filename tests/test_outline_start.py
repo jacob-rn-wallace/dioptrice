@@ -62,11 +62,16 @@ def _build(seed: int, n_cameras: int = 3, noise_px: float = 2.0, n_clicks: int =
     for ins, lm in limbs.items():
         others = np.concatenate([tr for k, tr in per_inst.items() if k != ins])
         for cam in cams:
-            if marks_kind == "sides":
+            if marks_kind in ("sides", "full"):
                 for sf, pick in zip(model.SIDE_FEATURES, synthetic.round_side_clicks(cam, lm, rng, noise_px, others)):
                     if pick is not None:
                         obs[cam.name]["edges"][model.feature_id(ins, "c", sf)] = {
                             "visible": True, "pending": False, "points": [{"x": float(a), "y": float(b)} for a, b in pick]}
+                if marks_kind == "full":  # plus the two end-face centres and one rim point on each end
+                    for feat, xy in synthetic.round_end_clicks(cam, lm, rng, noise_px, others).items():
+                        if xy is not None:
+                            obs[cam.name]["points"][model.feature_id(ins, "c", feat)] = {
+                                "x": float(xy[0]), "y": float(xy[1]), "visible": True, "pending": False}
                 continue
             uv, z = synthetic.project_points(cam, model.round_outline_points(lm, 128))
             if np.any(z <= 1.0):
@@ -222,6 +227,120 @@ def test_six_cylinders_marked_by_their_straight_sides_get_axes_but_not_lengths()
     chk = res.checks[0]
     assert not chk["informative"] and not chk["passed"], chk
     assert any("'h'" in w and "NOT determined" in w for w in res.warnings), res.warnings
+
+
+def _single_cylinder(seed=3):
+    spec = model.load_model_spec({
+        "name": "one", "dims": {"r": RADIUS, "h": None}, "guess": {"h": 140.0},
+        "primitives": {"c": {"type": "cylinder", "params": {"radius": "r", "height": "h"}}},
+        "instances": ["C1"], "features": [],
+    })
+    dims = {**spec.initial_dims(), "h": LENGTH}
+    R = model.rot_between(np.array([0.0, 1.0, 0.0]), np.array([0.3, 0.8, 0.5]) / np.linalg.norm([0.3, 0.8, 0.5]))
+    t = np.array([10.0, -5.0, 0.0])
+    cams = synthetic.make_random_cameras(np.array([t, t + 80.0]), n_cameras=3, seed=seed, focal_range=(5000.0, 6000.0), image_size=(6000, 4000))
+    return spec, dims, (R, t), cams
+
+
+def test_rim_point_is_scored_by_its_distance_to_the_projected_end_circle():
+    lm = {"centre": np.array([10.0, -5.0, 400.0]), "up": np.array([0.3, 0.9, 0.2]) / np.linalg.norm([0.3, 0.9, 0.2]),
+          "height": 120.0, "r0": 20.0, "r1": 20.0}
+    R, t, f, cx, cy = np.eye(3), np.zeros(3), 3000.0, 1200.0, 900.0
+    for end in (1, -1):
+        a = np.cross(lm["up"], [0.0, 0.0, 1.0]); a /= np.linalg.norm(a); b = np.cross(lm["up"], a)
+        for th in (0.3, 2.0, 4.1):
+            P = lm["centre"] + end * 0.5 * lm["height"] * lm["up"] + 20.0 * (np.cos(th) * a + np.sin(th) * b)
+            uv = np.array([f * P[0] / P[2] + cx, f * P[1] / P[2] + cy])
+            assert abs(bundle.round_rim_residual(R, t, f, cx, cy, lm, end, uv)) < 0.05  # a point anywhere on the rim fits
+        centre_uv = np.array([f * lm["centre"][0] / lm["centre"][2] + cx, f * lm["centre"][1] / lm["centre"][2] + cy])
+    # outside is positive, inside negative, about the displacement
+    P = lm["centre"] + 0.5 * lm["height"] * lm["up"] + 20.0 * a
+    uv = np.array([f * P[0] / P[2] + cx, f * P[1] / P[2] + cy])
+    c_uv = np.array([f * (lm["centre"] + 0.5 * lm["height"] * lm["up"])[0] / (lm["centre"] + 0.5 * lm["height"] * lm["up"])[2] + cx,
+                     f * (lm["centre"] + 0.5 * lm["height"] * lm["up"])[1] / (lm["centre"] + 0.5 * lm["height"] * lm["up"])[2] + cy])
+    out_dir = (uv - c_uv) / np.linalg.norm(uv - c_uv)
+    assert 4.0 < bundle.round_rim_residual(R, t, f, cx, cy, lm, 1, uv + 5.0 * out_dir) < 6.0
+    assert -6.0 < bundle.round_rim_residual(R, t, f, cx, cy, lm, 1, uv - 5.0 * out_dir) < -4.0
+    # a cone's tip has no rim; a rim behind the camera is a large penalty, not an exception
+    assert bundle.round_rim_residual(R, t, f, cx, cy, dict(lm, r1=0.0), 1, uv) == 0.0
+    assert bundle.round_rim_residual(R, t, f, cx, cy, dict(lm, centre=np.array([0.0, 0.0, -50.0])), 1, uv) == 1e3
+
+
+def test_end_marks_turn_an_instance_the_right_way_round_and_give_its_slide_and_length():
+    """The silhouette edges leave the axis direction and the slide along it open: the marked end-face centres
+    give both, and an instance whose marked top lies below its bottom is turned end for end."""
+    for seed in range(3, 40):  # a camera arrangement in which both end faces are seen by some photograph
+        spec, dims, (R0, t0), cams, = _single_cylinder(seed)
+        limb = model.model_round_limbs(spec, dims, pose=(R0, t0))[("c", model.LIMB_FEATURE)]
+        rng = np.random.default_rng(0)
+        obs = {c.name: {"width": c.width, "height": c.height, "points": {}, "edges": {}} for c in cams}
+        for cam in cams:
+            for feat, xy in synthetic.round_end_clicks(cam, limb, rng, 0.0).items():
+                if xy is not None and feat.startswith("f"):
+                    obs[cam.name]["points"][model.feature_id("C1", "c", feat)] = {"x": float(xy[0]), "y": float(xy[1]), "visible": True, "pending": False}
+        mfs = [marks.load_mark_file(obs[c.name], photo_id=c.name, feature_set="one") for c in cams]
+        sizes, pts_obs, _, _ = bundle._group_mark_files(mfs, set())
+        pmap = bundle._match_model_points(spec, pts_obs)
+        ends_seen = {pmap[fid][2] for per in pts_obs.values() for fid in per if fid in pmap}
+        if ends_seen == {"f+y", "f-y"}:
+            break
+    assert ends_seen == {"f+y", "f-y"}, ends_seen
+    cams_r = {c.name: bundle.CameraResult(photo_id=c.name, width=c.width, height=c.height, rvec=c.rvec, t=c.t, f_px=c.f_px,
+                                          f_start_px=c.f_px, pp_offset=c.pp_offset, rms_px2000=0.0, n_obs=0, from_reference=False) for c in cams}
+    flip = np.diag([1.0, -1.0, -1.0])
+    for label, R_start in (("right way round", R0), ("upside down", R0 @ flip)):
+        start = {"C1": (R_start, t0 + 37.0 * (R_start @ np.array([0.0, 1.0, 0.0])))}  # also slid off along the axis
+        new, heights = bundle.refine_round_ends(spec, dims, start, cams_r, pts_obs, pmap)
+        up_true = R0 @ np.array([0.0, 1.0, 0.0])
+        R1, t1 = new["C1"]
+        assert abs(float((R1 @ np.array([0.0, 1.0, 0.0])) @ up_true) - 1.0) < 1e-9, label  # the marked top is the +y end again
+        assert np.linalg.norm(t1 - t0) < 1e-6 or np.linalg.norm((t1 - t0) - up_true * float((t1 - t0) @ up_true)) < 1e-6
+        assert abs(heights["c"] - LENGTH) < 0.5, (label, heights)  # exact marks: the length comes out exact
+        assert np.linalg.norm(t1 - t0) < 1.0, (label, np.linalg.norm(t1 - t0))  # and so does the position along the axis
+
+
+def test_six_features_per_cylinder_start_from_nothing_and_fix_both_the_axes_and_the_length():
+    """Two silhouette edges, the two end-face centres and a rim point on each end: from three photographs and no
+    start poses the length is determined (edges alone leave it open) and the held-out check passes."""
+    spec, dims, poses, cams, mfs = _build(7, marks_kind="full")
+    n_pts = sum(len(mf.points) for mf in mfs)
+    assert n_pts >= 30, n_pts
+    res = bundle.solve_model_bundle(spec, mfs, initial_cameras=_camera_seeds(cams, seed=7))
+    assert res.limb_rms_px2000 < 1.5 and res.point_rms_px2000 < 1.8, (res.limb_rms_px2000, res.point_rms_px2000)
+    assert not synthetic.calibration_problems(res, {"h": LENGTH}, ["h"], rel_tol=0.03, abs_tol=2.0)
+    assert abs(res.dims["h"] - LENGTH) < 0.03 * LENGTH and res.sd["h"] < 2.0, (res.dims["h"], res.sd["h"])
+    chk = res.checks[0]
+    assert chk["informative"] and chk["passed"], chk
+    d_err, a_err = _geometry_errors(res, poses)
+    assert d_err < 4.0 and a_err < 2.0, (d_err, a_err)
+    assert any("end-face centres" in n for n in res.notes), res.notes
+
+
+def test_end_marks_resolve_what_a_single_view_of_the_edges_cannot():
+    """One photograph, start poses 6 degrees and 40 mm off. Edges alone: the length is not determined and the
+    orientation toward the camera drifts. With the end-face centres and rim points the length is determined
+    and the orientation is better, as the ellipse of each end constrains the tilt toward the camera."""
+    def perturb(poses, seed):
+        rng = np.random.default_rng(seed)
+        out = {}
+        for ins, (R, t) in poses.items():
+            d = rng.normal(size=3); d *= math.radians(6.0) / np.linalg.norm(d)
+            v = rng.normal(size=3); v *= 40.0 / np.linalg.norm(v)
+            out[ins] = (cv2.Rodrigues(d)[0] @ R, t + v)
+        return out
+
+    med_axis, h_res = {}, {}
+    for kind in ("sides", "full"):
+        spec, dims, poses, cams, mfs = _build(7, n_cameras=1, marks_kind=kind)
+        res = bundle.solve_model_bundle(spec, mfs, initial_cameras=_camera_seeds(cams, seed=7), initial_poses=perturb(poses, 7))
+        cam, cr = cams[0], res.cameras[cams[0].name]
+        ax = [math.degrees(math.acos(min(1.0, abs(float((cam.R @ (poses[i][0] @ [0, 1, 0])) @ (cr.R @ (res.poses[i][0] @ [0, 1, 0]))))))) for i in poses]
+        med_axis[kind], h_res[kind] = float(np.median(ax)), res
+    assert not math.isfinite(h_res["sides"].sd["h"]) or h_res["sides"].sd["h"] > 0.25 * h_res["sides"].dims["h"]  # edges: length open
+    full = h_res["full"]
+    assert full.checks[0]["informative"] and full.checks[0]["passed"], full.checks[0]
+    assert abs(full.dims["h"] - LENGTH) < 0.05 * LENGTH
+    assert med_axis["full"] < 0.6 * med_axis["sides"], med_axis  # the orientation toward the camera is better resolved
 
 
 if __name__ == "__main__":

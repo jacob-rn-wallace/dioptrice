@@ -244,6 +244,13 @@ LIMB_FEATURE = "limb"
 # A cylinder or cone is observed by its two straight silhouette sides (the edges seen at its left and
 # right, not the end rims): two edge marks per photograph, in either order.
 SIDE_FEATURES = ("side1", "side2")
+# A point on the circular edge (rim) of the +y (top) or -y (bottom) end face of a cylinder or cone. Which point
+# of the rim does not matter: it is scored by its distance to the end face's projected circle.
+RIM_FEATURES = ("rim+y", "rim-y")
+# A cylinder or cone is marked with six features: the two silhouette edges (SIDE_FEATURES), the centres of
+# the two end faces (the point features f+y and f-y, added automatically) and one rim point on each end.
+# A cone's pointed end has neither a centre nor a rim to mark: the two silhouette edges meet at its tip.
+ROUND_END_FACES = ("f+y", "f-y")
 
 # Named vertices (local frame) and edges (vertex index pairs) of the faceted
 # kinds. Edge keys are ``e<k>`` with k the position in the edge table.
@@ -500,6 +507,24 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
                 "its outline is observed through horizon points"
             )
         features.append((pn, ft))
+
+    def fixed_zero(v: Any) -> bool:
+        if isinstance(v, str):
+            m = _SCALED.match(v)
+            name = m.group(2) if m else v
+            return dims.get(name) is not None and float(dims[name]) == 0.0
+        return float(v) == 0.0
+
+    for pn, prim in primitives.items():
+        if not is_round_upright(prim):
+            continue
+        # The centres of a cylinder's or cone's two end faces are features. A cone's pointed end is not: its two
+        # silhouette edges meet at the tip, so marking it as well would add nothing.
+        tip = {"f+y": fixed_zero(prim.params.get("top_radius", prim.params["radius"])),
+               "f-y": fixed_zero(prim.params["radius"])}
+        for ft in ROUND_END_FACES:
+            if not tip[ft] and (pn, ft) not in features:
+                features.append((pn, ft))
 
     spec = ModelSpec(
         name=name,
@@ -1097,10 +1122,24 @@ def feature_label(spec: ModelSpec, instance: str, prim_name: str, feat: str) -> 
     kind = spec.primitives[prim_name].kind
     if feat in SIDE_FEATURES and kind in ("cylinder", "cone"):
         return (
-            f"{instance} {prim_name}: ONE STRAIGHT SIDE of the {kind}: the straight edge you see at its left "
-            "or right edge, from end to end, NOT the top or bottom rim and not painted lines. Click 2 or more "
-            "points along it. Mark the other side as the other one (either order is fine); leave a side "
-            "unmarked if it is hidden"
+            f"{instance} {prim_name}: one SILHOUETTE EDGE of the {kind}: the straight edge you see at its left "
+            "or right side, NOT the top or bottom rim and not painted lines. Click 2 or more points along the "
+            "part you can see (the whole edge need not be visible). Mark the other silhouette edge as the other "
+            "one (either order is fine); leave one unmarked if it is hidden"
+        )
+    if feat in RIM_FEATURES and kind in ("cylinder", "cone"):
+        end = "TOP (+y)" if feat == "rim+y" else "BOTTOM (-y)"
+        return (
+            f"{instance} {prim_name}: ANY ONE POINT on the circular edge (rim) of the {end} end face: click a "
+            "point of that edge you can see. Which point does not matter. Keep the same physical end as "
+            "'top' in every photograph"
+        )
+    if feat in ROUND_END_FACES and kind in ("cylinder", "cone"):
+        end = "TOP (+y)" if feat == "f+y" else "BOTTOM (-y)"
+        return (
+            f"{instance} {prim_name}: the CENTRE of the {end} end face: click the middle of that circular "
+            "face. Keep the same physical end as 'top' in every photograph; leave it unmarked if that face "
+            "is not visible"
         )
     if feat == LIMB_FEATURE and kind in ("cylinder", "cone"):
         return (
@@ -1110,7 +1149,7 @@ def feature_label(spec: ModelSpec, instance: str, prim_name: str, feat: str) -> 
         )
     if feat == LIMB_FEATURE:
         return (
-            f"{instance} {prim_name}: the HORIZON of the dome: click 5 or more points along "
+            f"{instance} {prim_name}: the SILHOUETTE EDGE of the dome: click 5 or more points along "
             "the outline where the dome's surface curves away out of view (not the flat "
             "base rim, not painted or modelled lines)"
         )

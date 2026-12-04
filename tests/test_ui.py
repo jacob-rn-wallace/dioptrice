@@ -452,7 +452,7 @@ def test_workbench_dome_horizon_marks_solve_and_overlay():
             project = _get_json(base + "/api/project")
             assert [lb["id"] for lb in project["model"]["limbs"]] == [lid]
             assert lid in project["edge_ids"]
-            assert any(f[0] == lid and "HORIZON" in f[2] for f in project["feature_sets"]["pavilion"])
+            assert any(f[0] == lid and "SILHOUETTE EDGE" in f[2] for f in project["feature_sets"]["pavilion"])
             # a dome has no edges of its own
             assert not any(e["primitive"] == "dome" for e in project["model"]["edges"])
             assert project["model"]["faces"]
@@ -546,7 +546,20 @@ def test_workbench_lists_marks_solves_and_overlays_round_solid_sides():
                 for sid in sides[pn]:
                     assert sid in project["edge_ids"], sid  # marked with the Edge tool, as a straight edge
                     entry = next(f for f in project["feature_sets"]["silo"] if f[0] == sid)
-                    assert "STRAIGHT SIDE" in entry[2] and "NOT the top or bottom rim" in entry[2], entry
+                    assert "SILHOUETTE EDGE" in entry[2] and "NOT the top or bottom rim" in entry[2], entry
+            # the six features of a cylinder: two silhouette edges, two end-face centres, one rim point per end
+            assert tank["rim_ids"] == [model.feature_id("S", "tank", rf) for rf in model.RIM_FEATURES]
+            assert roof["rim_ids"] == [model.feature_id("S", "roof", "rim-y")]  # a cone's tip has no rim
+            fset = {f[0]: f for f in project["feature_sets"]["silo"]}
+            for pn in solids:
+                for ft in model.ROUND_END_FACES:  # the end-face centres are ordinary model points
+                    fid = model.feature_id("S", pn, ft)
+                    if pn == "roof" and ft == "f+y":  # a cone's tip: its two silhouette edges meet there, nothing to mark
+                        assert fid not in fset, fid
+                        continue
+                    assert fid in fset and fid not in project["edge_ids"] and "CENTRE" in fset[fid][2], fid
+                for rid in rs[pn]["rim_ids"]:
+                    assert rid in fset and rid not in project["edge_ids"] and "circular edge" in fset[rid][2], rid
             solved = _post_json(base + "/api/solve", {"mode": "model"})["solve"]
             assert solved["limb_rms_px2000"] is not None and solved["limb_rms_px2000"] < 3.0
             for pn in solids:
@@ -556,6 +569,8 @@ def test_workbench_lists_marks_solves_and_overlays_round_solid_sides():
                 gap = _side_gap(rep, solids[pn], mf, sides[pn])
                 assert gap < 3.0, f"predicted sides of {pn} miss the marked clicks by {gap:.1f} px"
                 assert rep["limbs"] == []  # and no whole outline is drawn
+                entry = next(e for e in rep["sides"] if e["id"] == solids[pn])
+                assert len(entry["rims"]) == (2 if pn == "tank" else 1)  # the end circles the rim points go on
         finally:
             srv.shutdown()
             srv.server_close()
@@ -611,6 +626,13 @@ _SIDE_TOOL_JS = """<pre id="hzout">PENDING</pre><script>
   await handleImageClick(0, 0, 0, 60, 14); await handleImageClick(0, 0, 0, 63, 50);
   const m = getMarksObj(APP.viewers[0].photo, APP.activeSet);
   out.saved = Object.fromEntries(ids.map(id => [id, m.edges[id] ? m.edges[id].points.length : 0]));
+  // the Point tool marks a point on an end face's rim
+  document.getElementById('t-point').click();
+  const rim = APP.project.model.round_solids[0].rim_ids[0];
+  out.rimId = rim; out.rimIsEdge = isEdgeFeature(rim);
+  APP.activeFeature = rim;
+  await handleImageClick(0, 0, 0, 40, 30);
+  out.rimSaved = !!(m.points[rim] && m.points[rim].visible);
   out.photo = APP.viewers[0].photo; out.set = APP.activeSet;
  } catch (e) { out.exception = String(e && e.stack || e); }
  document.getElementById('hzout').textContent = 'JSON' + JSON.stringify(out);
@@ -648,6 +670,7 @@ def test_workbench_edge_tool_marks_the_two_sides_of_a_round_solid_in_a_real_brow
                 assert res["pendingLimb"] is False, res  # the Horizon tool does not start on a cylinder
                 assert all(res["edgeFlag"]), res  # the side ids are straight-edge features
                 assert list(res["saved"].values()) == [2, 2], res  # two clicks each, saved
+                assert res["rimIsEdge"] is False and res["rimSaved"] is True, res  # a rim point is a point mark
                 f = Path(tmpdir) / "proj" / "silo-marks" / f"silo-marks-{res['photo']}.json"
                 again = marks.load_mark_file(json.loads(f.read_text()), photo_id=res["photo"], feature_set="silo")
                 assert all(sid in again.edges and len(again.edges[sid].points) == 2 for sid in res["sideIds"])

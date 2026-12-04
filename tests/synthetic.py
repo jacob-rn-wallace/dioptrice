@@ -656,3 +656,50 @@ def round_side_clicks(cam, limb, rng, noise_px: float, other_tris=None, n: int =
         bad = np.any(pick[:, 0] < 0) or np.any(pick[:, 0] >= cam.width) or np.any(pick[:, 1] < 0) or np.any(pick[:, 1] >= cam.height)
         out.append(None if bad else pick)
     return out
+
+
+def round_end_clicks(cam, limb, rng, noise_px: float, other_tris=None):
+    """Clicks on the end faces of a cylinder or cone as a person could place them in one photograph.
+
+    Returns ``{"f+y": xy, "f-y": xy, "rim+y": xy, "rim-y": xy}`` with ``None`` where a feature cannot be seen:
+    an end-face centre is visible only when that face turns towards the camera (a cone's tip, whose face has
+    radius zero, always is), a rim point is a random visible point of the end's circular edge (visible
+    where the side or the end face turns towards the camera), and clicks hidden behind ``other_tris`` or
+    outside the image are not made. ``limb`` is a world-frame round-solid dict.
+    """
+    R, t = cam.R, np.asarray(cam.t, dtype=float)
+    cx, cy = cam.width / 2.0 + cam.pp_offset[0], cam.height / 2.0 + cam.pp_offset[1]
+    up_w = np.asarray(limb["up"], dtype=float)
+    a = np.cross(up_w, [0.0, 0.0, 1.0] if abs(up_w[2]) < 0.9 else [1.0, 0.0, 0.0])
+    a /= np.linalg.norm(a)
+    b = np.cross(up_w, a)
+    out: dict[str, np.ndarray | None] = {"f+y": None, "f-y": None, "rim+y": None, "rim-y": None}
+
+    def project(P_w):
+        Pc = R @ P_w + t
+        return np.array([cam.f_px * Pc[0] / Pc[2] + cx, cam.f_px * Pc[1] / Pc[2] + cy]), float(Pc[2]), Pc
+
+    def usable(uv, z):
+        if z <= 1.0 or not (0.0 <= uv[0] < cam.width and 0.0 <= uv[1] < cam.height):
+            return False
+        return other_tris is None or bool(visible_clicks(cam, uv.reshape(1, 2), other_tris, np.array([z]))[0])
+
+    for end, name, rname in ((1, "f+y", "rim+y"), (-1, "f-y", "rim-y")):
+        radius = float(limb["r1"] if end > 0 else limb["r0"])
+        c_w = np.asarray(limb["centre"], dtype=float) + end * 0.5 * float(limb["height"]) * up_w
+        uv, z, Pc = project(c_w)
+        to_cam = -Pc / np.linalg.norm(Pc)
+        cap_faces_camera = float((R @ (end * up_w)) @ to_cam) > 0.05
+        if (cap_faces_camera or radius <= 1e-9) and usable(uv, z):
+            out[name] = uv + rng.normal(0.0, noise_px, size=2)
+        if radius <= 1e-9:
+            continue
+        for _ in range(60):  # a random visible point of the rim
+            th = rng.uniform(0.0, 2.0 * np.pi)
+            rho = np.cos(th) * a + np.sin(th) * b
+            uv, z, Pc = project(c_w + radius * rho)
+            to_cam = -Pc / np.linalg.norm(Pc)
+            if (float((R @ rho) @ to_cam) > 0.05 or cap_faces_camera) and usable(uv, z):
+                out[rname] = uv + rng.normal(0.0, noise_px, size=2)
+                break
+    return out

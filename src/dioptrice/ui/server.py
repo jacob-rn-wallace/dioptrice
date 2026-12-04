@@ -295,6 +295,12 @@ def _serialize_model_geometry(
                 {
                     "id": model.feature_id(ins, pn, model.LIMB_FEATURE),
                     "side_ids": [model.feature_id(ins, pn, sf) for sf in model.SIDE_FEATURES],
+                    # a point on the circular edge of each end face that has one (a cone's tip has none)
+                    "rim_ids": [
+                        model.feature_id(ins, pn, rf)
+                        for rf, rad in zip(model.RIM_FEATURES, (float(lm["r1"]), float(lm["r0"])))
+                        if rad > 1e-9
+                    ],
                     "instance": ins,
                     "primitive": pn,
                     "label": model.feature_label(spec, ins, pn, model.SIDE_FEATURES[0]),
@@ -370,8 +376,8 @@ def _serialize_model_geometry(
 
 
 def _limb_prims(spec: ModelSpec, dims: Mapping[str, float]) -> list[tuple[str, str]]:
-    """``(primitive, group word)`` of every dome, whose curved horizon is marked with the Horizon tool."""
-    return [(pn, "horizon") for (pn, _) in model.model_limbs(spec, dims)]
+    """``(primitive, group word)`` of every dome, whose curved silhouette edge is marked with the Silhouette tool."""
+    return [(pn, "silhouette edge") for (pn, _) in model.model_limbs(spec, dims)]
 
 
 def _round_prims(spec: ModelSpec, dims: Mapping[str, float]) -> list[str]:
@@ -522,6 +528,7 @@ class _WorkbenchState:
                                 [20.0, 15.0],
                             ]
                         )
+                lim0 = {pn_: lm_ for (pn_, _), lm_ in model.model_round_limbs(self.config.spec, self.config.spec.initial_dims()).items()}
                 for pn in _round_prims(self.config.spec, self.config.spec.initial_dims()):
                     for k, sf in enumerate(model.SIDE_FEATURES):
                         sid = model.feature_id(ins, pn, sf)
@@ -529,9 +536,21 @@ class _WorkbenchState:
                             entries.append(
                                 [
                                     sid,
-                                    f"{ins}:{pn} sides",
+                                    f"{ins}:{pn} silhouette edges",
                                     model.feature_label(self.config.spec, ins, pn, sf),
                                     [20.0 + 12.0 * k, 15.0],
+                                ]
+                            )
+                    for k, rf in enumerate(model.RIM_FEATURES):
+                        rad = float(lim0[pn]["r1"] if rf == "rim+y" else lim0[pn]["r0"])
+                        rid = model.feature_id(ins, pn, rf)
+                        if rad > 1e-9 and rid not in seen_ids:
+                            entries.append(
+                                [
+                                    rid,
+                                    f"{ins}:{pn} end rims",
+                                    model.feature_label(self.config.spec, ins, pn, rf),
+                                    [20.0 + 12.0 * k, 30.0],
                                 ]
                             )
             out[self.config.default_set] = entries
@@ -750,7 +769,22 @@ class _WorkbenchState:
                     for _line, ends in pred:
                         segs.append([round(float(ends[0, 0]), 2), round(float(ends[0, 1]), 2),
                                      round(float(ends[1, 0]), 2), round(float(ends[1, 1]), 2)])
-                sides_2d.append({"id": rs["id"], "side_ids": rs["side_ids"], "segments": segs})
+                rims = []  # the circular edge of each end face, so rim points can be placed on it
+                up_ = lim["up"]
+                a_ = np.cross(up_, [0.0, 0.0, 1.0] if abs(up_[2]) < 0.9 else [1.0, 0.0, 0.0])
+                a_ /= np.linalg.norm(a_)
+                b_ = np.cross(up_, a_)
+                th_ = np.linspace(0.0, 2.0 * math.pi, 73)
+                for end_, rad_ in ((1, lim["r1"]), (-1, lim["r0"])):
+                    if rad_ <= 1e-9:
+                        continue
+                    c_ = lim["centre"] + end_ * 0.5 * lim["height"] * up_
+                    ring = c_ + rad_ * (np.outer(np.cos(th_), a_) + np.outer(np.sin(th_), b_))
+                    pc = ring @ R.T + t
+                    if np.all(pc[:, 2] > 10.0):
+                        q = _project_cam_pts(pc, f_px, w, h, pp)
+                        rims.append([[round(float(x), 2), round(float(y), 2)] for x, y in q])
+                sides_2d.append({"id": rs["id"], "side_ids": rs["side_ids"], "segments": segs, "rims": rims})
             limbs_2d: list[dict[str, Any]] = []
             for lb in (mod_geom or {}).get("limbs", []):
                 cam_c = -R.T @ t

@@ -118,23 +118,23 @@ function drawHorizonOverlay(ctx, cam, scale) {
 function horizonClick(cam, pt) {
   const b = State.blocks[State.selectedBlockId];
   if (!b || !(BlockTemplates[b.type] || {}).curved) {
-    showToast('Select a dome, cylinder or cone block first, then mark its horizon'); return;
+    showToast('Select a dome, cylinder or cone block first, then mark its silhouette edge'); return;
   }
   if (!State.pendingHorizon || State.pendingHorizon.camId !== cam.id || State.pendingHorizon.blockId !== b.id) {
     State.pendingHorizon = { camId: cam.id, blockId: b.id, points: [] };
   }
   State.pendingHorizon.points.push({ x: pt.ix, y: pt.iy });
-  showToast(`Horizon of ${b.id}: ${State.pendingHorizon.points.length} point(s). Click along the outline (5+ advised); Enter or right-click finishes`);
+  showToast(`Silhouette edge of ${b.id}: ${State.pendingHorizon.points.length} point(s). Click along the outline (5+ advised); Enter or right-click finishes`);
   render2DViewport();
 }
 
 function finishHorizon() {
   const p = State.pendingHorizon;
   if (!p) return;
-  if (p.points.length < 3) { showToast('A horizon needs at least 3 points (5 or more advised)'); return; }
+  if (p.points.length < 3) { showToast('A silhouette edge needs at least 3 points (5 or more advised)'); return; }
   const cam = State.cameras.find(c => c.id === p.camId);
   if (!cam) { State.pendingHorizon = null; return; }
-  pushUndo(`Mark horizon of ${p.blockId}`);
+  pushUndo(`Mark silhouette edge of ${p.blockId}`);
   cam.limbs = (cam.limbs || []).filter(l => l.blockId !== p.blockId);
   cam.limbs.push({ id: State.nextFeatureId++, blockId: p.blockId, points: p.points });
   State.pendingHorizon = null;

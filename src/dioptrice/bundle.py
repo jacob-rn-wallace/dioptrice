@@ -432,6 +432,7 @@ def _collect_limb_obs(
     *,
     qualify_ids: bool = False,
     side_lookup: Mapping[str, tuple[str, str]] | None = None,
+    rim_lookup: Mapping[str, tuple[str, str, int]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Gather dome horizon and round-solid marks per photograph, keyed by the ``..._limb`` feature id.
 
@@ -439,9 +440,12 @@ def _collect_limb_obs(
     ``<INSTANCE>_<PRIMITIVE>_limb`` id; all clicks are kept (not line-fitted) and the value is an array.
     A cylinder or cone is seen through its two straight silhouette sides, two edge marks with the ids
     ``<INSTANCE>_<PRIMITIVE>_side1`` and ``_side2`` (``side_lookup``; each 2 or more clicks, in either
-    order), and may also carry an older whole-outline ``_limb`` mark; the value is then a ``RoundMarks``.
+    order), and may also carry an older whole-outline ``_limb`` mark; the value is then a ``RoundMarks``,
+    which also carries any rim points (``rim_lookup``: the point marks ``<INSTANCE>_<PRIMITIVE>_rim+y`` and
+    ``rim-y``, one on the circular edge of each end face).
     """
     side_lookup = side_lookup or {}
+    rim_lookup = rim_lookup or {}
     round_keys = {model.feature_id(i, p, model.LIMB_FEATURE) for (i, p) in side_lookup.values()}
     out: dict[str, dict[str, Any]] = {}
     for mf in mark_files:
@@ -466,6 +470,15 @@ def _collect_limb_obs(
                     rm.outline = pts
                 else:
                     out.setdefault(mf.photo_id, {})[key] = pts
+        for pid_, pm in mf.points.items():
+            key = marks.scoped_feature_id(mf.feature_set, pid_) if qualify_ids else pid_
+            if key in rim_lookup:
+                ins, pn, end = rim_lookup[key]
+                lk = model.feature_id(ins, pn, model.LIMB_FEATURE)
+                rm = out.setdefault(mf.photo_id, {}).setdefault(lk, RoundMarks())
+                if not isinstance(rm, RoundMarks):
+                    rm = out[mf.photo_id][lk] = RoundMarks(outline=rm)
+                rm.rims.append((end, np.array([float(pm.x), float(pm.y)])))
     return out
 
 
@@ -474,6 +487,7 @@ def _undistort_mark(mark: Any, cam_vec: np.ndarray, w: int, h: int) -> Any:
         return RoundMarks(
             sides=[undistort_px(a, cam_vec, w, h) for a in mark.sides],
             outline=None if mark.outline is None else undistort_px(mark.outline, cam_vec, w, h),
+            rims=[(e, undistort_px(np.asarray(p, dtype=float).reshape(1, 2), cam_vec, w, h)[0]) for e, p in mark.rims],
         )
     return undistort_px(np.asarray(mark, dtype=float).reshape(-1, 2), cam_vec, w, h)
 
@@ -489,7 +503,7 @@ def _mark_usable(mark: Any) -> bool:
 def _mark_rows(mark: Any) -> int:
     """Residual rows a mark contributes: 2 per click of a straight side, 1 per click of an outline."""
     if isinstance(mark, RoundMarks):
-        return 2 * sum(len(a) for a in mark.sides if len(a) >= 2) + (
+        return 2 * sum(len(a) for a in mark.sides if len(a) >= 2) + len(mark.rims) + (
             len(mark.outline) if mark.outline is not None and len(mark.outline) >= 3 else 0
         )
     return len(mark)
@@ -600,20 +614,29 @@ def round_limb_residuals(
 class RoundMarks:
     """Marks on one round solid (cylinder or cone) in one photograph.
 
-    ``sides``: up to two straight edge marks (each (n, 2) clicks, n >= 2): the straight sides seen
-    at the solid's left and right edge, in either order. ``outline``: an older whole-silhouette mark
-    (3 or more clicks around the hull of the two end circles), still accepted.
+    ``sides``: up to two straight edge marks (each (n, 2) clicks, n >= 2): the silhouette edges seen
+    at the solid's left and right side, in either order. ``rims``: up to two points, each on the
+    circular edge of an end face (+1 top, -1 bottom); which point of the edge does not matter.
+    ``outline``: an older whole-silhouette mark (3 or more clicks around the hull of the two end
+    circles), still accepted. The end-face centres are ordinary model points (``f+y``, ``f-y``).
     """
 
     sides: list[np.ndarray] = field(default_factory=list)
     outline: np.ndarray | None = None
+    rims: list[tuple[int, np.ndarray]] = field(default_factory=list)  # (+1 top / -1 bottom end, (x, y))
 
     def points(self) -> np.ndarray:
-        parts = list(self.sides) + ([self.outline] if self.outline is not None else [])
+        parts = list(self.sides) + ([self.outline] if self.outline is not None else []) + [
+            np.asarray(p, dtype=float).reshape(1, 2) for _, p in self.rims
+        ]
         return np.vstack(parts) if parts else np.zeros((0, 2))
 
     def usable(self) -> bool:
-        return any(len(a) >= 2 for a in self.sides) or (self.outline is not None and len(self.outline) >= 3)
+        return (
+            any(len(a) >= 2 for a in self.sides)
+            or (self.outline is not None and len(self.outline) >= 3)
+            or bool(self.rims)
+        )
 
 
 def _round_side_geometry(
@@ -723,16 +746,52 @@ def round_side_residuals(
     return np.concatenate(out) if out else np.zeros(0)
 
 
+def round_rim_residual(
+    R: np.ndarray, t: np.ndarray, f_px: float, cx: float, cy: float, limb: Mapping[str, Any],
+    end: int, xy: np.ndarray, n: int = 128,
+) -> float:
+    """Signed pixel distance of a click from the projected circular edge of one end face.
+
+    ``end`` is +1 for the top (+y) and -1 for the bottom end. Positive outside the projected circle (an
+    ellipse), negative inside, zero on it, so a point anywhere on the rim fits. An end whose radius is
+    zero (a cone's tip) has no rim and returns 0; a rim behind the camera returns a large penalty.
+    """
+    r = float(limb["r1"] if end > 0 else limb["r0"])
+    if r <= 1e-9:
+        return 0.0
+    up = np.asarray(limb["up"], dtype=float)
+    a = np.cross(up, [0.0, 0.0, 1.0] if abs(up[2]) < 0.9 else [1.0, 0.0, 0.0])
+    a /= np.linalg.norm(a)
+    b = np.cross(up, a)
+    th = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    c = np.asarray(limb["centre"], dtype=float) + end * 0.5 * float(limb["height"]) * up
+    P = c + r * (np.outer(np.cos(th), a) + np.outer(np.sin(th), b))
+    Xc = P @ np.asarray(R, dtype=float).T + np.asarray(t, dtype=float)
+    if np.any(Xc[:, 2] <= 1.0):
+        return 1e3
+    uv = np.column_stack([f_px * Xc[:, 0] / Xc[:, 2] + cx, f_px * Xc[:, 1] / Xc[:, 2] + cy])
+    A, B = uv, np.roll(uv, -1, axis=0)
+    E = B - A
+    p = np.asarray(xy, dtype=float)
+    tpar = np.clip(((p - A) * E).sum(axis=1) / np.maximum((E * E).sum(axis=1), 1e-12), 0.0, 1.0)
+    dist = float(np.min(np.linalg.norm(p - (A + tpar[:, None] * E), axis=1)))
+    cross = E[:, 0] * (p[1] - A[:, 1]) - E[:, 1] * (p[0] - A[:, 0])
+    inside = bool(np.all(cross >= 0.0) or np.all(cross <= 0.0))  # the projected circle is convex
+    return -dist if inside else dist
+
+
 def round_marks_residuals(
     R: np.ndarray, t: np.ndarray, f_px: float, cx: float, cy: float, limb: Mapping[str, Any],
     mark: "RoundMarks | np.ndarray", n: int = 128, with_extent: bool = True,
 ) -> np.ndarray:
-    """All residuals (pixels) of the marks on one round solid: its straight sides, then any whole outline."""
+    """All residuals (pixels) of the marks on one round solid: silhouette edges, rim points, any whole outline."""
     if not isinstance(mark, RoundMarks):
         return round_limb_residuals(R, t, f_px, cx, cy, limb, np.asarray(mark, dtype=float), n=n)
     parts = []
     if any(len(a) >= 2 for a in mark.sides):
         parts.append(round_side_residuals(R, t, f_px, cx, cy, limb, mark.sides, with_extent=with_extent))
+    if mark.rims:
+        parts.append(np.array([round_rim_residual(R, t, f_px, cx, cy, limb, e, p, n=n) for e, p in mark.rims]))
     if mark.outline is not None and len(mark.outline) >= 3:
         parts.append(round_limb_residuals(R, t, f_px, cx, cy, limb, mark.outline, n=n))
     return np.concatenate(parts) if parts else np.zeros(0)
@@ -1322,15 +1381,19 @@ def seed_round_instance_poses(
     *,
     n_starts: int = 48,
     seed: int = 0,
+    point_obs: Mapping[str, Mapping[str, tuple[float, float]]] | None = None,
+    point_map: Mapping[str, tuple[str, str, str]] | None = None,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Start poses for model instances observed only by the outlines of round solids.
+    """Start poses for model instances observed only through round solids (silhouette edges, rim and
+    end-face-centre marks).
 
     The cameras are taken as known (approximate is enough). For each instance seen in two or
     more photographs: the mean of its clicks in every photograph is a ray towards the instance;
     the rays are intersected for a start position, and the pose (rotation vector and translation)
     is then refined from ``n_starts`` random rotations by robust least squares on the outline
-    residuals (``round_limb_residuals``), keeping the lowest cost. Rotation about a cylinder's own
-    axis does not change its outline, so it is left at whatever the fit reached.
+    residuals (silhouette edges, rim points, and the end-face centres given as ``point_obs`` with
+    ``point_map``), keeping the lowest cost. Rotation about a cylinder's own axis does not change
+    its outline, so it is left at whatever the fit reached.
 
     Instances with fewer than two photographs, or whose outlines cannot be fitted (cost not
     finite), are left out of the result: the caller keeps the identity pose for them. Dome
@@ -1347,17 +1410,26 @@ def seed_round_instance_poses(
                 marks_of.setdefault(ins, []).append((pid, pn, mk_))
     out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     loc = model.model_round_limbs(spec, dims)
+    pts_local = model.model_points(spec, dims) if point_map else {}
+    pt_marks_of: dict[str, list[tuple[str, str, str, tuple[float, float]]]] = {}
+    for pid, per in (point_obs or {}).items():
+        for fid, xy in per.items():
+            if fid in (point_map or {}) and pid in cam_vecs:
+                ins_, pn_, ft_ = point_map[fid]
+                if ins_ in instances and (pn_, ft_) in pts_local:
+                    pt_marks_of.setdefault(ins_, []).append((pid, pn_, ft_, xy))
     for k, ins in enumerate(instances):
         mk = marks_of.get(ins, [])
-        pids = sorted({m[0] for m in mk})
-        if len(pids) < 2:
+        pk = pt_marks_of.get(ins, [])
+        pids = sorted({m[0] for m in mk} | {m[0] for m in pk})
+        if len(pids) < 2 or not mk:
             continue
         prims = sorted({m[1] for m in mk})
         c_ref = np.mean([loc[(pn, model.LIMB_FEATURE)]["centre"] for pn in prims], axis=0)
         # a ray through the mean click of each photograph, intersected
         rays_cam, rays_px, rays_sz = [], [], []
         for pid in pids:
-            allpts = np.vstack([_mark_points(m[2]) for m in mk if m[0] == pid])
+            allpts = np.vstack([_mark_points(m[2]) for m in mk if m[0] == pid] + [np.array([m[3]]) for m in pk if m[0] == pid])
             rays_cam.append(cam_vecs[pid])
             rays_px.append(tuple(allpts.mean(axis=0)))
             rays_sz.append(sizes[pid])
@@ -1372,6 +1444,13 @@ def seed_round_instance_poses(
             R_c = cv2.Rodrigues(cv_[:3])[0]
             geo.append((pn, pts, R_c, cv_[3:6], math.exp(float(cv_[6])), w / 2.0 + float(cv_[7]), h / 2.0 + float(cv_[8]), 2000.0 / max(w, h)))
 
+        geo_pt = []
+        for pid, pn, ft, xy in pk:
+            cv_ = cam_vecs[pid]
+            w, h = sizes[pid]
+            geo_pt.append((pts_local[(pn, ft)], np.asarray(xy, dtype=float), cv2.Rodrigues(cv_[:3])[0], cv_[3:6],
+                           math.exp(float(cv_[6])), w / 2.0 + float(cv_[7]), h / 2.0 + float(cv_[8]), 2000.0 / max(w, h)))
+
         def resid(x: np.ndarray) -> np.ndarray:
             R_i = cv2.Rodrigues(x[:3])[0]
             parts = []
@@ -1379,6 +1458,12 @@ def seed_round_instance_poses(
                 lm = loc[(pn, model.LIMB_FEATURE)]  # the instance pose turns the model frame's limb
                 lw = dict(lm, centre=R_i @ lm["centre"] + x[3:6], up=R_i @ lm["up"])
                 parts.append(round_marks_residuals(R_c, t_c, f, cx, cy, lw, pts, n=48) * sc)
+            for X_loc, xy, R_c, t_c, f, cx, cy, sc in geo_pt:  # end-face centres: ordinary reprojection
+                Xc = R_c @ (R_i @ X_loc + x[3:6]) + t_c
+                if Xc[2] <= 1.0:
+                    parts.append(np.array([1e3 * sc, 1e3 * sc]))
+                else:
+                    parts.append(np.array([f * Xc[0] / Xc[2] + cx - xy[0], f * Xc[1] / Xc[2] + cy - xy[1]]) * sc)
             return np.concatenate(parts)
 
         rots = Rotation.random(n_starts, random_state=np.random.default_rng(rng_seed.spawn(1)[0]))
@@ -1405,6 +1490,118 @@ def seed_round_instance_poses(
         sol = least_squares(resid, best_x, loss="soft_l1", f_scale=3.0, max_nfev=60, method="trf")
         out[ins] = (cv2.Rodrigues(sol.x[:3])[0], sol.x[3:6].copy())
     return out
+
+
+def refine_round_ends(
+    spec: ModelSpec,
+    dims: Mapping[str, float],
+    poses: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    cameras: Mapping[str, "CameraResult"],
+    point_obs: Mapping[str, Mapping[str, tuple[float, float]]],
+    point_map: Mapping[str, tuple[str, str, str]],
+    limb_obs: Mapping[str, Mapping[str, Any]] | None = None,
+    limb_lookup: Mapping[str, tuple[str, str]] | None = None,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
+    """Slide each single-cylinder (or cone) instance along its axis, and estimate its length, from end-face centres.
+
+    The axis (rotation) of every pose is taken as known, e.g. from the silhouette edges. A marked end-face
+    centre is a ray from a camera; the point where that ray passes closest to the axis gives that end's
+    position along it. With both ends seen the instance is centred between them and the primitive's height
+    is estimated; with one end seen the instance is slid so that end sits where marked and the length is left
+    alone. Rays within 10 degrees of the axis (an end-on view) are skipped. Returns ``(poses, heights)`` with
+    ``heights`` the estimated length per primitive name (median over the instances that gave one). An instance
+    whose marked top end lies below its marked bottom end is turned end for end (the names of the flipped
+    instances are left in ``refine_round_ends.last_flipped``).
+    """
+    round_pns = {pn for (pn, _) in model.model_round_limbs(spec, dims)}
+    loc = model.model_round_limbs(spec, dims)
+    new_poses = dict(poses)
+    per_prim: dict[str, list[float]] = {}
+    flipped: list[str] = []
+    ends: dict[str, dict[int, list[float]]] = {}
+    for pid, per in point_obs.items():
+        cam = cameras.get(pid)
+        if cam is None:
+            continue
+        C = -cam.R.T @ np.asarray(cam.t, dtype=float)
+        cx, cy = cam.width / 2.0 + cam.pp_offset[0], cam.height / 2.0 + cam.pp_offset[1]
+        for fid, xy in per.items():
+            if fid not in point_map:
+                continue
+            ins, pn, ft = point_map[fid]
+            if pn not in round_pns or ft not in model.ROUND_END_FACES or ins not in poses:
+                continue
+            if sum(1 for p in spec.primitives.values() if is_round_prim(p)) != 1 or len(spec.primitives) != 1:
+                continue  # stacked or mixed instances are left to the solver
+            R_i, t_i = poses[ins]
+            c0 = R_i @ loc[(pn, model.LIMB_FEATURE)]["centre"] + t_i
+            u = R_i @ loc[(pn, model.LIMB_FEATURE)]["up"]
+            d = cam.R.T @ np.array([(xy[0] - cx) / cam.f_px, (xy[1] - cy) / cam.f_px, 1.0])
+            d /= np.linalg.norm(d)
+            if abs(float(d @ u)) > math.cos(math.radians(10.0)):
+                continue
+            # closest approach of the ray C + l d to the axis c0 + s u: minimise |C + l d - c0 - s u|
+            w0 = C - c0
+            a_, b_, c_ = float(d @ d), float(d @ u), float(u @ u)
+            den = a_ * c_ - b_ * b_
+            if den < 1e-9:
+                continue
+            s_ = (a_ * float(u @ w0) - b_ * float(d @ w0)) / den  # position along the axis from the centre
+            ends.setdefault(ins, {}).setdefault(1 if ft == "f+y" else -1, []).append(s_)
+    for ins, e in ends.items():
+        pn = next(iter(round_pns))
+        R_i, t_i = poses[ins]
+        u = R_i @ loc[(pn, model.LIMB_FEATURE)]["up"]
+        h = float(loc[(pn, model.LIMB_FEATURE)]["height"])
+        top = float(np.mean(e[1])) if 1 in e else None
+        bot = float(np.mean(e[-1])) if -1 in e else None
+        if top is not None and bot is not None and top < bot:
+            # The silhouette edges cannot tell the two ends apart, so the axis may point the wrong way round:
+            # turn the instance end for end (180 degrees about a perpendicular axis through its centre).
+            R_i = R_i @ np.diag([1.0, -1.0, -1.0])
+            u = -u
+            top, bot = -top, -bot
+            new_poses[ins] = (R_i, t_i)
+            flipped.append(ins)
+        if top is not None and bot is not None:
+            shift, length = 0.5 * (top + bot), top - bot
+            if length > 1e-6:
+                per_prim.setdefault(pn, []).append(length)
+        elif top is not None or bot is not None:
+            # one end seen: put it where it was marked, the length as it is. The body may extend from that end
+            # either way along the axis: keep the placement under which the silhouette marks fit better.
+            def place(R_, u_, sgn):
+                s_end = (top if top is not None else bot) * sgn
+                return (R_, t_i + (s_end - 0.5 * h * (1.0 if top is not None else -1.0)) * u_)
+
+            cand = [place(R_i, u, 1.0), place(R_i @ np.diag([1.0, -1.0, -1.0]), -u, -1.0)]
+            if limb_obs is not None and limb_lookup is not None:
+                costs = []
+                for Rc_, tc_ in cand:
+                    lm0 = loc[(pn, model.LIMB_FEATURE)]
+                    lw = dict(lm0, centre=Rc_ @ lm0["centre"] + tc_, up=Rc_ @ lm0["up"])
+                    tot = 0.0
+                    for pid, per in limb_obs.items():
+                        cam = cameras.get(pid)
+                        for lid, mk_ in per.items():
+                            if cam is not None and limb_lookup[lid][0] == ins:
+                                r_ = round_marks_residuals(
+                                    cam.R, cam.t, cam.f_px, cam.width / 2.0 + cam.pp_offset[0],
+                                    cam.height / 2.0 + cam.pp_offset[1], lw, mk_,
+                                ) * (2000.0 / max(cam.width, cam.height))
+                                tot += float(np.sum(np.minimum(r_ * r_, 1e4)))
+                    costs.append(tot)
+                new_poses[ins] = cand[int(np.argmin(costs))]
+            else:
+                new_poses[ins] = cand[0]
+            continue
+        new_poses[ins] = (R_i, t_i + shift * u)
+    refine_round_ends.last_flipped = flipped  # type: ignore[attr-defined]
+    return new_poses, {pn: float(np.median(v)) for pn, v in per_prim.items()}
+
+
+def is_round_prim(prim: Any) -> bool:
+    return model.is_round_upright(prim)
 
 
 def instance_outline_rms(
@@ -1709,6 +1906,39 @@ def _side_lookup(spec: ModelSpec) -> dict[str, tuple[str, str]]:
     }
 
 
+def _structural_points(spec: ModelSpec, point_map: Mapping[str, tuple[str, str, str]]) -> dict[str, tuple[str, str, str]]:
+    """Matched model points other than the end-face centres of cylinders and cones (those belong to the round solid)."""
+    round_pns = {pn for (pn, _) in model.model_round_limbs(spec, spec.initial_dims())}
+    return {f: v for f, v in point_map.items() if not (v[1] in round_pns and v[2] in model.ROUND_END_FACES)}
+
+
+def _without_end_marks(
+    spec: ModelSpec, mark_files: Sequence[MarkFile], qualify_ids: bool
+) -> list[MarkFile]:
+    """Copies of the mark files without the marks that depend on a cylinder's or cone's length: the rim
+    points and the end-face centres. What is left (silhouette edges) does not move with the length."""
+    round_pns = {pn for (pn, _) in model.model_round_limbs(spec, spec.initial_dims())}
+    drop = set(_rim_lookup(spec))
+    drop |= {model.feature_id(ins, pn, ft) for ins in spec.instances for pn in round_pns for ft in model.ROUND_END_FACES}
+    out = []
+    for mf in mark_files:
+        keep = {
+            k: v for k, v in mf.points.items()
+            if (marks.scoped_feature_id(mf.feature_set, k) if qualify_ids else k) not in drop
+        }
+        out.append(dataclasses.replace(mf, points=keep) if len(keep) != len(mf.points) else mf)
+    return out
+
+
+def _rim_lookup(spec: ModelSpec) -> dict[str, tuple[str, str, int]]:
+    """Feature ids of the rim points of every cylinder and cone instance: id -> (instance, primitive, end)."""
+    round_pns = {pn for (pn, _) in model.model_round_limbs(spec, spec.initial_dims())}
+    return {
+        model.feature_id(ins, pn, rf): (ins, pn, 1 if rf.endswith("+y") else -1)
+        for ins in spec.instances for pn in sorted(round_pns) for rf in model.RIM_FEATURES
+    }
+
+
 def _limb_lookup(spec: ModelSpec) -> dict[str, tuple[str, str]]:
     d0 = spec.initial_dims()
     round_pns = {pn for (pn, _) in model.model_round_limbs(spec, d0)}
@@ -1749,8 +1979,8 @@ def solve_model_bundle(
     if opts.reseed_rounds <= 0 or fix_instance_poses or len(spec.instances) < 2 or not limb_lookup:
         return res
     sizes, pts_obs, edge_obs, _ = _group_mark_files(mark_files, skip, qualify_ids=opts.qualify_ids)
-    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids, side_lookup=_side_lookup(spec))
-    if not limb_obs or reference is not None or _match_model_edges(spec, edge_obs) or _match_model_points(spec, pts_obs):
+    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids, side_lookup=_side_lookup(spec), rim_lookup=_rim_lookup(spec))
+    if not limb_obs or reference is not None or _match_model_edges(spec, edge_obs) or _structural_points(spec, _match_model_points(spec, pts_obs)):
         return res
     reseeded: list[str] = []
     for rnd in range(opts.reseed_rounds):
@@ -1762,7 +1992,10 @@ def solve_model_bundle(
         if not bad:
             break
         cv_ = {pid: _cam_vec_from_estimate(c) for pid, c in res.cameras.items()}
-        got = seed_round_instance_poses(spec, res.dims, limb_obs, limb_lookup, cv_, sizes, bad, seed=rnd + 1)
+        got = seed_round_instance_poses(
+            spec, res.dims, limb_obs, limb_lookup, cv_, sizes, bad, seed=rnd + 1,
+            point_obs=pts_obs, point_map=_match_model_points(spec, pts_obs),
+        )
         if not got:
             break
         try:
@@ -1819,10 +2052,10 @@ def _solve_model_bundle_once(
         for ins in spec.instances
         for pn in sorted({k[0] for k in model.model_limbs(spec, _d0)} | round_pns)
     }
-    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids, side_lookup=_side_lookup(spec))
+    limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids, side_lookup=_side_lookup(spec), rim_lookup=_rim_lookup(spec))
     solve_notes: list[str] = []
 
-    if opts.staged_lengths and limb_obs and not edge_map and not point_map and not active_ref and spec.free_symbols():
+    if opts.staged_lengths and limb_obs and not edge_map and not _structural_points(spec, point_map) and not active_ref and spec.free_symbols():
         # Outline-only models start badly with the lengths free: fit the poses (and cameras) with every
         # free length fixed at its guess first, then free the lengths from that solution.
         start_dims = dict(initial_dims or spec.initial_dims())
@@ -1831,7 +2064,7 @@ def _solve_model_bundle_once(
         )
         try:
             first = _solve_model_bundle_once(
-                fixed_spec, mark_files, reference=reference, initial_cameras=initial_cameras,
+                fixed_spec, _without_end_marks(spec, mark_files, opts.qualify_ids), reference=reference, initial_cameras=initial_cameras,
                 initial_poses=initial_poses, fix_instance_poses=fix_instance_poses, skip_photos=skip,
                 options=dataclasses.replace(opts, staged_lengths=False, reseed_rounds=0), focal_guesses=focal_guesses,
             )
@@ -1839,11 +2072,27 @@ def _solve_model_bundle_once(
             first = None  # the plain solve below still runs
         if first is not None:
             initial_cameras, initial_poses = first.cameras, first.poses
+            # the silhouette edges fix each axis but not where the solid sits along it or how long it is:
+            # take both from the marked end-face centres where they were seen
+            refined, heights = refine_round_ends(
+                spec, {**start_dims, **first.dims}, first.poses, first.cameras, pts_obs, point_map,
+                limb_obs=limb_obs, limb_lookup=limb_lookup,
+            )
+            if refined is not first.poses:
+                initial_poses = refined
+            for pn_, hv in heights.items():
+                hp = spec.primitives[pn_].params.get("height")
+                if isinstance(hp, str) and spec.dims.get(model._symbol_name(hp)) is None:
+                    start_dims[model._symbol_name(hp)] = hv
+                    solve_notes.append(
+                        f"Length of {pn_!r} started at {hv:.1f} from the marked end-face centres (median over the instances that showed both ends)."
+                    )
+            initial_dims = {**start_dims, **{k: v for k, v in first.dims.items() if k in spec.angles}}
             solve_notes.extend(n for n in first.notes if "seeded from their outlines" in n)
             solve_notes.append(
-                "Started in two stages: poses and cameras first with every free length held at its guess "
-                f"(outline rms {first.limb_rms_px2000 if first.limb_rms_px2000 is not None else float('nan'):.2f} px), "
-                "then the lengths freed."
+                "Started in two stages: poses and cameras first from the silhouette edges alone, with every free "
+                f"length held at its guess (silhouette rms {first.limb_rms_px2000 if first.limb_rms_px2000 is not None else float('nan'):.2f} px), "
+                "then the lengths freed and the end-face centres and rim points brought in."
             )
 
     dims_start = dict(initial_dims or spec.initial_dims())
@@ -1903,7 +2152,7 @@ def _solve_model_bundle_once(
             + (
                 ": a model seen only by round-solid outlines (no edges, points or reference) cannot "
                 "estimate its cameras; give approximate cameras as initial_cameras"
-                if limb_obs and not edge_map and not point_map and not active_ref else ""
+                if limb_obs and not edge_map and not _structural_points(spec, point_map) and not active_ref else ""
             )
         )
 
@@ -1918,12 +2167,12 @@ def _solve_model_bundle_once(
     # poses from the outlines in two or more photographs (cameras taken as given).
     seeded_instances: list[str] = []
     if initial_poses is None and limb_obs:
-        edge_pt_instances = {v[0] for v in edge_map.values()} | {v[0] for v in point_map.values()}
+        edge_pt_instances = {v[0] for v in edge_map.values()} | {v[0] for v in _structural_points(spec, point_map).values()}
         cand = [ins for ins in spec.instances if ins not in edge_pt_instances]
         if cand:
             for _a, _v in spec.angle_defaults().items():
                 dims_start.setdefault(_a, _v)
-            got = seed_round_instance_poses(spec, dims_start, limb_obs, limb_lookup, cam_vecs, sizes, cand)
+            got = seed_round_instance_poses(spec, dims_start, limb_obs, limb_lookup, cam_vecs, sizes, cand, point_obs=pts_obs, point_map=point_map)
             for ins, pose in got.items():
                 poses_start[ins] = pose
                 seeded_instances.append(ins)

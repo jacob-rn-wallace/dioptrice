@@ -216,3 +216,21 @@ def test_cylinder_and_cone_dimensions_are_recovered_from_straight_sides_only():
     for sym in ("cr", "ch", "kh"):  # the radius and, as the solids are stacked, both lengths are determined
         assert sym not in synthetic.flagged_symbols(res, [sym]), sym
         assert abs(res.dims[sym] - truth[sym]) < 0.04 * truth[sym] + 2.0, (sym, res.dims[sym], truth[sym])
+
+
+def test_a_cones_pointed_end_is_not_a_feature_to_mark():
+    """The two silhouette edges of a cone meet at its tip, so only the end faces that have an area get a centre point."""
+    spec = model.load_model_spec({
+        "dims": {"r": 10.0, "h": None, "tr": 0.0, "r2": None}, "guess": {"h": 50.0, "r2": 4.0},
+        "primitives": {
+            "full": {"type": "cone", "params": {"radius": "r", "top_radius": "tr", "height": "h"}},
+            "frustum": {"type": "cone", "params": {"radius": "r", "top_radius": "r2", "height": "h"}, "place": {"to": "full"}},
+            "down": {"type": "cone", "params": {"radius": 0.0, "top_radius": "r", "height": "h"}, "place": {"to": "full"}},
+            "tube": {"type": "cylinder", "params": {"radius": "r", "height": "h"}, "place": {"to": "full"}},
+        },
+    })
+    feats = set(spec.features)
+    assert ("full", "f+y") not in feats and ("full", "f-y") in feats  # a locked-zero top radius: the tip
+    assert ("frustum", "f+y") in feats and ("frustum", "f-y") in feats  # a free top radius may not be a point
+    assert ("down", "f-y") not in feats and ("down", "f+y") in feats  # a cone standing on its tip
+    assert ("tube", "f+y") in feats and ("tube", "f-y") in feats

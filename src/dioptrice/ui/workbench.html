@@ -268,7 +268,7 @@
     <button id="t-select" class="active" title="Select / Move vertex (V)">Move<br>(V)</button>
     <button id="t-point" title="Mark point feature (P)">Point<br>(P)</button>
     <button id="t-edge" title="Mark line segment edge (E)">Edge<br>(E)</button>
-    <button id="t-limb" title="Mark a dome's horizon: click 5+ points along the outline where the surface curves out of view; Enter or right-click finishes (H). Cylinders and cones are marked with the Edge tool (E): their two straight sides, not the end rims">Horizon<br>(H)</button>
+    <button id="t-limb" title="Mark a dome's silhouette edge: click 5+ points along the outline where the surface curves out of view; Enter or right-click finishes (H). A cylinder or cone has six features instead: two straight silhouette edges (Edge tool, E), the centre of each end face and one point on the rim of each end (Point tool, P)">Silhouette<br>(H)</button>
     <button id="t-corr" title="Click model edge in World Viewer then click/place image feature (C)">Link<br>(C)</button>
     <button id="t-del" class="warn" title="Delete placed mark (X)">Del<br>(X)</button>
     <button id="t-nv" title="Mark active feature Not Visible (N)">N/Vis<br>(N)</button>
@@ -379,7 +379,7 @@
 
   <div id="status-line">
     <span id="stat-msg">Ready.</span>
-    <span>Keys: V=Move, P=Point, E=Edge, H=Horizon, C=Link, X=Del, N=NotVis, R=Reproj, W=Wire, D=Dual, L=CamView</span>
+    <span>Keys: V=Move, P=Point, E=Edge, H=Silhouette, C=Link, X=Del, N=NotVis, R=Reproj, W=Wire, D=Dual, L=CamView</span>
   </div>
 </div>
 
@@ -650,7 +650,7 @@ function drawImageViewer(vIdx) {
       g.fillStyle = pt.kind === 'ref' ? '#38b6ff' : '#35e86c';
       g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill();
     }
-    // Predicted dome horizon (curved part only), dashed
+    // Predicted dome silhouette edge (curved part only), dashed
     g.setLineDash([6, 4]);
     g.strokeStyle = '#ffa63a';
     for (const lb of rep.limbs || []) {
@@ -661,6 +661,15 @@ function drawImageViewer(vIdx) {
       }
     }
     // Predicted straight sides of cylinders and cones (the two silhouette edges, not the end rims), solid
+    g.setLineDash([]);
+    g.strokeStyle = 'rgba(255,166,58,0.45)'; g.lineWidth = 1; g.setLineDash([3, 4]);
+    for (const rs of rep.sides || []) {  // the circular edge (rim) of each end face
+      for (const ring of rs.rims || []) {
+        g.beginPath();
+        ring.forEach((q, i) => { const [x, y] = toScreen(q[0], q[1]); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
+        g.stroke();
+      }
+    }
     g.setLineDash([]);
     g.strokeStyle = '#ffa63a'; g.lineWidth = 1.5;
     for (const rs of rep.sides || []) {
@@ -868,19 +877,19 @@ function advancePendingFeature(kind = null) {
   return null;
 }
 
-// Dome horizon (limb): several clicks along the outline where the surface curves out of view.
+// Dome silhouette edge (limb): several clicks along the outline where the surface curves out of view.
 function handleLimbClick(vIdx, px, py) {
   const v = APP.viewers[vIdx];
   const m = getMarksObj(v.photo, APP.activeSet);
   const limbs = APP.project?.model?.limbs || [];
-  if (!limbs.length) { setStatus('This model has no dome (a cylinder or cone is marked with the Edge tool: its two straight sides)', true); return; }
+  if (!limbs.length) { setStatus('This model has no dome (a cylinder or cone is marked with the Edge tool for its two silhouette edges, and the Point tool for its end-face centres and rim points)', true); return; }
   if (!v.pendingLimb) {
     const chosen = limbs.find(l => l.id === APP.activeFeature) || limbs.find(l => !m.edges[l.id]) || limbs[0];
     v.pendingLimb = { fid: chosen.id, points: [] };
   }
   v.pendingLimb.points.push({ x: px, y: py });
   const n = v.pendingLimb.points.length;
-  setStatus(`Horizon ${v.pendingLimb.fid}: ${n} point(s). Click more along the outline (5+ advised); Enter or right-click finishes, Backspace removes the last, Esc cancels`);
+  setStatus(`Silhouette edge ${v.pendingLimb.fid}: ${n} point(s). Click more along the outline (5+ advised); Enter or right-click finishes, Backspace removes the last, Esc cancels`);
   drawImageViewer(vIdx);
 }
 
@@ -888,7 +897,7 @@ async function finishLimb(vIdx) {
   const v = APP.viewers[vIdx];
   const pl = v.pendingLimb;
   if (!pl) return;
-  if (pl.points.length < 3) { setStatus('A horizon needs at least 3 points (5 or more advised)', true); return; }
+  if (pl.points.length < 3) { setStatus('A silhouette edge needs at least 3 points (5 or more advised)', true); return; }
   const m = getMarksObj(v.photo, APP.activeSet);
   APP.undoStack.push({ photo: v.photo, fset: APP.activeSet, snapshot: JSON.stringify(m) });
   m.edges[pl.fid] = { group: currentFeatureMeta(pl.fid)[1], visible: true, points: pl.points };
@@ -896,7 +905,7 @@ async function finishLimb(vIdx) {
   APP.activeFeature = pl.fid;
   v.pendingLimb = null;
   await saveMarks(v.photo, APP.activeSet);
-  setStatus(`Horizon ${pl.fid} saved with ${pl.points.length} points`);
+  setStatus(`Silhouette edge ${pl.fid} saved with ${pl.points.length} points`);
   renderFeatureList(); drawImageViewer(vIdx); drawWorldViewer();
 }
 
