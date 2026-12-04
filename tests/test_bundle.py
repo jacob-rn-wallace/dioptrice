@@ -522,7 +522,11 @@ def test_model_bundle_uses_edge_curvature_to_determine_k1():
                                                "points": [{"x": float(a), "y": float(b)} for a, b in uv]}
     obs = _distort_marks(obs, cams, k_true)
     mfs = [marks.load_mark_file(obs[c.name], photo_id=c.name, feature_set="all") for c in cams]
-    res = bundle.solve_model_bundle(spec, mfs, reference=ref, options=bundle.BundleOptions(distortion="k1", distortion_min_marks=5))
+    assert bundle.BundleOptions().distortion_straightness is False  # opt-in: see HANDOFF ablation
+    res = bundle.solve_model_bundle(
+        spec, mfs, reference=ref,
+        options=bundle.BundleOptions(distortion="k1", distortion_min_marks=5, distortion_straightness=True),
+    )
     assert res.straightness_rms_px2000 is not None and res.straightness_rms_px2000 < 1.5, res.straightness_rms_px2000
     n_ok = 0
     for pid, cr in res.cameras.items():

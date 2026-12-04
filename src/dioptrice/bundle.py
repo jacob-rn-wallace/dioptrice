@@ -23,9 +23,10 @@ Honest limits:
   = ``c + (q - c)(1 + k1 r^2 + k2 r^4)`` with ``q`` the ideal pixel and ``r`` the distance from the principal
   point over half the image diagonal. Point residuals distort the prediction; edge and horizon marks are
   undistorted instead. An edge clicked with only two points does not reveal curvature, so distortion is then
-  constrained by where edges sit, not by how they bend; an edge clicked with three or more points also adds
-  straightness residuals (each click's distance from the best-fit line of the undistorted clicks) in the model
-  bundle. ``distortion_share="camera"`` ties k across photographs whose mark files carry the same ``camera``
+  constrained by where edges sit, not by how they bend. ``distortion_straightness=True`` (off by default)
+  adds, for edges clicked three or more times, straightness residuals (each click's distance from the best-fit
+  line of the undistorted clicks) in the model bundle; in a 5-seed synthetic test they lowered the reported k sd
+  by about 19 percent without improving k, so they are opt-in. Extra clicks still help by averaging click noise. ``distortion_share="camera"`` ties k across photographs whose mark files carry the same ``camera``
   value; ``distortion_min_marks`` flags a k resting on too few marks (no sd, a warning). Ray angles and
   triangulation start values use the raw pixels. Tangential, fisheye and checkerboard calibration are out of scope.
 - Gauss-Newton covariance captures statistical uncertainty only; narrow ray
@@ -91,7 +92,7 @@ class BundleOptions:
     distortion: str = "none"  # "none" | "k1" | "k1k2": per-camera radial terms, solved in the final stage
     distortion_prior: float = 0.1  # sigma of the zero-centred prior on each k (normalised radius)
     distortion_min_marks: int = 15  # a camera with fewer marks still fits k, but it is reported as not reliable
-    distortion_straightness: bool = True  # edges of 3+ clicks add straightness residuals when distortion is on
+    distortion_straightness: bool = False  # opt in: edges of 3+ clicks add straightness residuals (they lower the reported k sd without improving k)
     distortion_share: str = "none"  # "camera": photographs with the same mark-file `camera` metadata share one k
 
 
