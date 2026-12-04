@@ -103,6 +103,54 @@ class PlaceRelation:
 
 
 @dataclass(frozen=True)
+class AngleSpec:
+    """An angle symbol in degrees: fixed (``value``) or free (``value is None``).
+
+    A free angle starts at ``guess``, is bounded to ``[lo, hi]`` and may carry a Gaussian
+    prior of ``prior_sd`` degrees centred on ``guess``. Angles are fitted linearly (lengths
+    are fitted in log space), so zero and negative angles are fine.
+    """
+
+    value: float | None = None
+    guess: float = 0.0
+    lo: float = -180.0
+    hi: float = 180.0
+    prior_sd: float | None = None
+
+
+@dataclass(frozen=True)
+class KnownSize:
+    """A stated size of a dimension symbol, with its tolerance and source.
+
+    ``role="anchor"``: the symbol is fixed at ``value`` and sets the scale (it is no longer
+    solved). ``role="check"``: the symbol is solved from the photographs and compared with
+    ``value`` afterwards; it never enters the fit. One symbol cannot be both, so a size is never
+    used to anchor and to check at once.
+    """
+
+    value: float
+    tol: float
+    source: str
+    role: str
+
+
+@dataclass(frozen=True)
+class RotateRelation:
+    """Single-axis rotation of a primitive about one of its own axes (Facade's twirl).
+
+    Applied after ``attach`` / ``place``: the primitive turns by ``angle`` (degrees, a number
+    or an angle symbol) about its local ``axis`` through ``pivot``: ``"centre"`` (its
+    bounding-box centre) or a face name such as ``"f-y"`` (a hinge on that face). Primitives
+    attached to or placed on a rotated primitive follow it, but a ``place`` relation uses
+    its parent's unrotated local extents.
+    """
+
+    axis: str
+    angle: str | float
+    pivot: str = "centre"
+
+
+@dataclass(frozen=True)
 class PrimitiveSpec:
     """One named parametric primitive in a model.
 
@@ -118,6 +166,7 @@ class PrimitiveSpec:
     attach: AttachRelation | None = None
     params: dict[str, str | float] = field(default_factory=dict)
     place: PlaceRelation | None = None
+    rotate: RotateRelation | None = None
 
 
 @dataclass
@@ -130,6 +179,16 @@ class ModelSpec:
     primitives: dict[str, PrimitiveSpec]
     instances: list[str]
     features: list[tuple[str, str]]
+    angles: dict[str, AngleSpec] = field(default_factory=dict)
+    known: dict[str, KnownSize] = field(default_factory=dict)
+
+    def free_angles(self) -> list[str]:
+        """Ordered names of unknown angle symbols (degrees)."""
+        return [k for k, v in self.angles.items() if v.value is None]
+
+    def angle_defaults(self) -> dict[str, float]:
+        """Fixed angle values, and the guess of every free angle (degrees)."""
+        return {k: (v.guess if v.value is None else float(v.value)) for k, v in self.angles.items()}
 
     def free_symbols(self) -> list[str]:
         """Return ordered names of unknown (``None``) dimension symbols."""
@@ -245,8 +304,54 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
     dims: dict[str, float | None] = {
         str(k): (None if v is None else float(v)) for k, v in raw_dims.items()
     }
+    known: dict[str, KnownSize] = {}
+    for kname, kd in (data.get("known") or {}).items():
+        kname = str(kname)
+        if kname not in dims:
+            raise ModelError(f"'known' names unknown dimension {kname!r}")
+        if not isinstance(kd, Mapping) or "value" not in kd:
+            raise ModelError(f"'known' entry {kname!r} needs a 'value'")
+        role = str(kd.get("role", "anchor"))
+        if role not in ("anchor", "check"):
+            raise ModelError(f"'known' entry {kname!r}: role must be 'anchor' or 'check'")
+        val, tol = float(kd["value"]), float(kd.get("tol", 0.0))
+        if val <= 0.0 or tol < 0.0:
+            raise ModelError(f"'known' entry {kname!r}: value must be positive and tol not negative")
+        if role == "anchor":
+            if dims[kname] is not None and abs(dims[kname] - val) > 1e-9 * max(1.0, val):
+                raise ModelError(f"{kname!r} is anchored at {val:g} but 'dims' fixes it at {dims[kname]:g}")
+            dims[kname] = val
+        elif dims[kname] is not None:
+            raise ModelError(
+                f"{kname!r} is fixed in 'dims', so it cannot also be a held-out check "
+                "(a size is never used to anchor and to check)"
+            )
+        known[kname] = KnownSize(val, tol, str(kd.get("source", "stated")), role)
+
     raw_guess = data.get("guess") or {}
     guess: dict[str, float] = {str(k): float(v) for k, v in raw_guess.items()}
+
+    angles: dict[str, AngleSpec] = {}
+    for aname, a in (data.get("angles") or {}).items():
+        aname = str(aname)
+        if aname in dims:
+            raise ModelError(f"Angle {aname!r} has the same name as a dimension")
+        if isinstance(a, (int, float)):
+            angles[aname] = AngleSpec(value=float(a))
+        elif isinstance(a, Mapping):
+            if a.get("value") is not None:
+                angles[aname] = AngleSpec(value=float(a["value"]))
+            else:
+                lo, hi = float(a.get("min", -180.0)), float(a.get("max", 180.0))
+                g = float(a.get("guess", 0.0))
+                if not (lo < hi and lo <= g <= hi):
+                    raise ModelError(f"Angle {aname!r}: need min < max and min <= guess <= max")
+                sd = a.get("prior_sd")
+                if sd is not None and float(sd) <= 0.0:
+                    raise ModelError(f"Angle {aname!r}: prior_sd must be positive")
+                angles[aname] = AngleSpec(None, g, lo, hi, None if sd is None else float(sd))
+        else:
+            raise ModelError(f"Angle {aname!r} must be a number or an object")
 
     raw_prims = data.get("primitives")
     if not isinstance(raw_prims, Mapping) or not raw_prims:
@@ -339,6 +444,22 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
                 )
             place = PlaceRelation(to=str(place_raw["to"]), axes=axes)
 
+        rotate: RotateRelation | None = None
+        rot_raw = pdata.get("rotate")
+        if rot_raw is not None:
+            if not isinstance(rot_raw, Mapping) or rot_raw.get("axis") not in _AXIS_INDEX or "angle" not in rot_raw:
+                raise ModelError(f"'rotate' on {pname!r} needs 'axis' (x, y or z) and 'angle'")
+            ang = rot_raw["angle"]
+            if isinstance(ang, str):
+                if ang not in angles:
+                    raise ModelError(f"'rotate' on {pname!r} references unknown angle {ang!r}")
+            else:
+                ang = float(ang)
+            pivot = str(rot_raw.get("pivot", "centre"))
+            if pivot != "centre":
+                _validate_face_name(pivot)
+            rotate = RotateRelation(axis=str(rot_raw["axis"]), angle=ang, pivot=pivot)
+
         primitives[str(pname)] = PrimitiveSpec(
             name=str(pname),
             kind=kind,
@@ -347,6 +468,7 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
             attach=attach,
             params=params,
             place=place,
+            rotate=rotate,
         )
 
     instances = [str(i) for i in (data.get("instances") or [name])]
@@ -373,6 +495,8 @@ def parse_model_spec(data: Mapping[str, Any]) -> ModelSpec:
         primitives=primitives,
         instances=instances,
         features=features,
+        angles=angles,
+        known=known,
     )
     # Validate tree acyclicity and guesses upfront
     primitive_frames(spec, spec.initial_dims())
@@ -483,6 +607,25 @@ def primitive_frames(
     frames: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     visiting: set[str] = set()
 
+    def finish(name: str, R: np.ndarray, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Apply the primitive's own ``rotate`` (if any) and store its frame."""
+        rel = spec.primitives[name].rotate
+        if rel is not None:
+            ang = rel.angle
+            deg = (
+                float(dims[ang]) if ang in dims else spec.angle_defaults()[ang]
+            ) if isinstance(ang, str) else float(ang)
+            axis = np.zeros(3, dtype=float)
+            axis[_AXIS_INDEX[rel.axis]] = 1.0
+            Rth = cv2.Rodrigues(axis * math.radians(deg))[0]
+            piv = np.zeros(3, dtype=float)
+            if rel.pivot != "centre":
+                piv = face_vector(rel.pivot) * primitive_size(spec, dims, name) / 2.0
+            t = t + R @ (piv - Rth @ piv)
+            R = R @ Rth
+        frames[name] = (R, t)
+        return frames[name]
+
     def resolve(name: str) -> tuple[np.ndarray, np.ndarray]:
         if name in frames:
             return frames[name]
@@ -507,11 +650,9 @@ def primitive_frames(
                     t_loc[i] = _bound(sp[i], a.parent_bound) - _bound(sc[i], a.self_bound) + off
                 else:
                     t_loc[i] = off
-            frames[name] = (Rp, Rp @ t_loc + tp)
-            return frames[name]
+            return finish(name, Rp, Rp @ t_loc + tp)
         if prim.attach is None:
-            frames[name] = (np.eye(3), np.zeros(3, dtype=float))
-            return frames[name]
+            return finish(name, np.eye(3), np.zeros(3, dtype=float))
 
         visiting.add(name)
         rel = prim.attach
@@ -531,8 +672,7 @@ def primitive_frames(
         cen_p = fp * sp / 2.0
         cen_c = R_loc @ (fs * sc / 2.0)
         t_loc = cen_p - cen_c
-        frames[name] = (Rp @ R_loc, Rp @ t_loc + tp)
-        return frames[name]
+        return finish(name, Rp @ R_loc, Rp @ t_loc + tp)
 
     for pname in spec.primitives:
         resolve(pname)

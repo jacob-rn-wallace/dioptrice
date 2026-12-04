@@ -62,6 +62,9 @@ CAM_NP = 9
 # Radial distortion (optional, per camera): columns 9 (k1) and 10 (k2) of a camera vector.
 # Forward model, as in the Studio: with q the ideal pinhole pixel, c the principal point and
 # r = |q - c| / (half image diagonal), the observed pixel is  c + (q - c) (1 + k1 r^2 + k2 r^4).
+# An angle whose Gauss-Newton sd exceeds this many degrees is reported as weakly determined.
+ANGLE_WEAK_SD_DEG = 10.0
+
 DIST_MODES = {"none": 0, "k1": 1, "k1k2": 2}
 
 
@@ -215,6 +218,7 @@ class ModelBundleResult:
     warnings: list[str] = field(default_factory=list)
     limb_rms_px2000: float | None = None
     straightness_rms_px2000: float | None = None  # RMS bend of 3+ click edges once undistorted (distortion on)
+    checks: list[dict[str, Any]] = field(default_factory=list)  # held-out ``known`` sizes: measured vs stated
 
 
 def _cam_vec_from_estimate(est: CameraPoseEstimate | CameraResult) -> np.ndarray:
@@ -1414,6 +1418,8 @@ def solve_model_bundle(
     limb_obs = _collect_limb_obs(mark_files, skip, limb_lookup, qualify_ids=opts.qualify_ids)
 
     dims_start = dict(initial_dims or spec.initial_dims())
+    for _a, _v in spec.angle_defaults().items():
+        dims_start.setdefault(_a, _v)
     poses_start: dict[str, tuple[np.ndarray, np.ndarray]] = {
         ins: (
             (np.asarray(initial_poses[ins][0], dtype=float), np.asarray(initial_poses[ins][1], dtype=float))
@@ -1480,7 +1486,11 @@ def solve_model_bundle(
     else:
         fix_scale_sym = fix_first_dim_for_scale and len(free_all) > 0
     free_syms = free_all[1:] if fix_scale_sym else free_all
-    nD = len(free_syms)
+    free_angs = spec.free_angles()  # angle symbols (degrees) are fitted linearly, after the log lengths
+    nL = len(free_syms)
+    nD = nL + len(free_angs)
+    scale_scan = initial_cameras is None and not active_ref and not fix_scale_sym and len(free_all) < len(spec.dims)
+    ang_prior = [(j, a) for j, a in enumerate(free_angs) if spec.angles[a].prior_sd]
 
     # If no reference points anchor world frame and instance poses are free, fix instance 0 pose
     has_ref_obs = any(fid in active_ref for pid in posed for fid in pts_obs.get(pid, {}))
@@ -1552,7 +1562,9 @@ def solve_model_bundle(
             if ndist > 1:
                 C0[i, 10] = float(getattr(est, "k2", 0.0))
     C_init = C0.copy()
-    D0 = np.asarray([math.log(dims_start[s]) for s in free_syms], dtype=float)
+    for _a, _v in spec.angle_defaults().items():  # an initial estimate may have replaced the table
+        dims_start.setdefault(_a, _v)
+    D0 = np.asarray([math.log(dims_start[s]) for s in free_syms] + [dims_start[a] for a in free_angs], dtype=float)
     I0 = np.asarray(
         [
             np.concatenate(
@@ -1586,6 +1598,8 @@ def solve_model_bundle(
             d = dict(dims_start)
             for i, sym in enumerate(free_syms):
                 d[sym] = float(math.exp(float(vec[i])))
+            for j, a in enumerate(free_angs):
+                d[a] = float(vec[nL + j])
             poses = dict(poses_start)
             off_i = nD
             for ins, ii in inst_idx.items():
@@ -1716,6 +1730,8 @@ def solve_model_bundle(
             pri = _camera_priors(C, C_init, f_arr, posed_sizes, ref_mask, False, opts)
             if kd:
                 pri.extend((C[:, CAM_NP:cp] / opts.distortion_prior * opts.prior_weight * k_own[:, None]).ravel().tolist())
+            for _j, _a in ang_prior:
+                pri.append((d[_a] - spec.angles[_a].guess) / spec.angles[_a].prior_sd * opts.prior_weight)
             return np.asarray(out + pri, dtype=float)
 
         nx = nD + 6 * nI + cp * nfc
@@ -1723,7 +1739,7 @@ def solve_model_bundle(
             continue
         n_poly_rows = sum(len(v) for v in mod_poly.values()) if kd else 0
         n_obs_rows = 2 * (len(ref_pt_terms) + len(mod_pt_terms) + len(mod_edge_terms)) + n_limb_rows + n_poly_rows
-        nr = n_obs_rows + (3 + kd) * nC
+        nr = n_obs_rows + (3 + kd) * nC + len(ang_prior)
         S = lil_matrix((nr, nx), dtype=int)
 
         row = 0
@@ -1785,16 +1801,48 @@ def solve_model_bundle(
                 col = nD + 6 * nI + cp * fc_map[ci]
                 S[row : row + kd, col : col + cp] = 1
             row += kd
+        for j, _a in ang_prior:
+            S[row, nL + j] = 1
+            row += 1
+        for j, _a in ang_prior:
+            S[row, nL + j] = 1
+            row += 1
 
+        if scale_scan and label.startswith("A") and not nfc and nL:
+            # No reference sets the scale and a fixed size anchors it: the initial estimate's scale comes
+            # from guesses. Rescale the free lengths, instance positions and camera translations together
+            # (image unchanged for edges) and keep the factor that fits the anchored size best.
+            C_base, D_base, I_base = C0.copy(), D0.copy(), I0.copy()
+            best_s, best_cost = 1.0, math.inf
+            for s_try in np.exp(np.linspace(math.log(1 / 8.0), math.log(8.0), 33)):
+                C0 = C_base.copy()
+                C0[:, 3:6] *= s_try
+                D_t = D_base.copy()
+                D_t[:nL] += math.log(s_try)
+                I_t = I_base.copy()
+                if nI:
+                    I_t[:, 3:6] *= s_try
+                r_t = resid(np.concatenate([D_t, I_t.ravel() if nI else np.zeros(0)]))[:n_obs_rows]
+                f2 = opts.f_scale**2
+                cost = float(np.sum(2.0 * f2 * (np.sqrt(1.0 + r_t**2 / f2) - 1.0)))
+                if cost < best_cost:
+                    best_s, best_cost = float(s_try), cost
+            C0 = C_base.copy()
+            C0[:, 3:6] *= best_s
+            D0 = D_base.copy()
+            D0[:nL] += math.log(best_s)
+            I0 = I_base.copy()
+            if nI:
+                I0[:, 3:6] *= best_s
         x0 = np.concatenate(
             [D0, I0.ravel() if nI else np.zeros(0), C0[free_cams, :cp].ravel() if nfc else np.zeros(0)]
         )
         lo_c, hi_c = _camera_bounds([posed_sizes[c] for c in free_cams], opts, kd)
         lo = np.asarray(
-            [math.log(1e-3)] * nD + [-np.inf] * (6 * nI) + lo_c, dtype=float
+            [math.log(1e-3)] * nL + [spec.angles[a].lo for a in free_angs] + [-np.inf] * (6 * nI) + lo_c, dtype=float
         )
         hi = np.asarray(
-            [math.log(1e6)] * nD + [np.inf] * (6 * nI) + hi_c, dtype=float
+            [math.log(1e6)] * nL + [spec.angles[a].hi for a in free_angs] + [np.inf] * (6 * nI) + hi_c, dtype=float
         )
 
         r0 = resid(x0)
@@ -1810,7 +1858,7 @@ def solve_model_bundle(
             method="trf",
         )
         final_dims, final_poses, C0 = unpack(sol.x)
-        D0 = np.asarray([math.log(final_dims[s]) for s in free_syms], dtype=float)
+        D0 = np.asarray([math.log(final_dims[s]) for s in free_syms] + [final_dims[a] for a in free_angs], dtype=float)
         if nI:
             I0 = np.asarray(
                 [
@@ -1838,7 +1886,7 @@ def solve_model_bundle(
         )
         dof = max(len(final_sol.fun) - len(final_sol.x), 1)
         s2 = 2.0 * float(final_sol.cost) / dof
-        for i, sym in enumerate(free_syms):
+        for i, sym in enumerate(free_syms + free_angs):
             col = J[:, i]
             col_norm = float(np.linalg.norm(col))
             if J.shape[1] > 1:
@@ -1847,11 +1895,41 @@ def solve_model_bundle(
                 perp_norm = float(np.linalg.norm(col - other @ coeff))
             else:
                 perp_norm = col_norm
+            kind = "Angle" if sym in spec.angles else "Dimension"
             if col_norm < 1e-8 or perp_norm <= 1e-6 * max(col_norm, 1.0):
                 sd_out[sym] = math.inf
-                warnings.append(f"Dimension {sym!r} is NOT determined by the bundle.")
+                warnings.append(f"{kind} {sym!r} is NOT determined by the bundle.")
+            elif sym in spec.angles:  # linear parameter: sd in degrees
+                sd_out[sym] = float(math.sqrt(s2) / perp_norm)
+                if sd_out[sym] > ANGLE_WEAK_SD_DEG:
+                    warnings.append(
+                        f"Angle {sym!r} is weakly determined (sd {sd_out[sym]:.1f} deg); "
+                        "do not read it as a measurement."
+                    )
             else:
                 sd_out[sym] = float(final_dims[sym] * math.sqrt(s2) / perp_norm)
+
+    # Held-out known sizes (role "check"): solved from the photographs, never used in the fit
+    known_checks: list[dict[str, Any]] = []
+    for ksym, ks in spec.known.items():
+        if ks.role != "check" or ksym not in final_dims:
+            continue
+        sd_k = sd_out.get(ksym, math.nan)
+        diff = float(final_dims[ksym]) - ks.value
+        determined = math.isfinite(sd_k)
+        known_checks.append({
+            "symbol": ksym, "expected": ks.value, "tol": ks.tol, "source": ks.source,
+            "measured": float(final_dims[ksym]), "sd": sd_k, "diff": diff,
+            "z": diff / sd_k if determined and sd_k > 0 else None,
+            "passed": bool(determined and abs(diff) <= ks.tol + 2.0 * sd_k),
+        })
+        if not determined:
+            warnings.append(f"Check {ksym!r} cannot be evaluated: the size is NOT determined by the bundle.")
+        elif abs(diff) > ks.tol + 2.0 * sd_k:
+            warnings.append(
+                f"Check {ksym!r} FAILED: measured {final_dims[ksym]:.2f} vs stated {ks.value:g} "
+                f"(tolerance {ks.tol:g}, sd {sd_k:.2f}, source {ks.source})."
+            )
 
     # Per-category final RMS diagnostics
     pts_final = model.model_points(spec, final_dims) if mod_pt_terms else {}
@@ -1980,4 +2058,5 @@ def solve_model_bundle(
         warnings=warnings,
         limb_rms_px2000=float(math.sqrt(float(np.mean(limb_err2)))) if limb_err2 else None,
         straightness_rms_px2000=float(math.sqrt(float(np.mean(straight_err2)))) if straight_err2 else None,
+        checks=known_checks,
     )
